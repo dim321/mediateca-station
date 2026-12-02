@@ -42,6 +42,7 @@ if printf '%s\n' "$setup" | grep -q '/home/stream'; then
 fi
 printf '%s\n' "$setup" | grep -q 'chmod o+x /home/voxel' || fail "setup must make /home/voxel traversable for mediateca"
 printf '%s\n' "$setup" | grep -q 'install -d -m 0750 -o root -g mediateca /etc/mediateca-station' || fail "setup must make /etc/mediateca-station traversable by mediateca"
+printf '%s\n' "$setup" | grep -q 'apt_install wireguard' || fail "setup must install wireguard"
 
 fake_root=$(mktemp -d)
 mkdir -p "$fake_root/deploy"
@@ -62,5 +63,115 @@ printf '%s\n' "$hosts" | grep -qx "$HUB_HOSTS_IP $HUB_HOSTNAME" || fail "hub lin
 unit=$(render_unit)
 printf '%s\n' "$unit" | grep -qx 'User=mediateca' || fail "user"
 printf '%s\n' "$unit" | grep -qx 'ExecStart=/usr/local/bin/mediateca-station -config /etc/mediateca-station/config.yaml' || fail "exec"
+
+mac=aa:bb:cc:dd:ee:ff
+if render_station_udev 'not-a-mac' >/dev/null 2>"$tmp/mac-err"; then
+  fail "bad mac must fail"
+fi
+udev=$(render_station_udev "$mac")
+printf '%s\n' "$udev" | grep -q "ATTR{address}==\"$mac\"" || fail "udev mac"
+printf '%s\n' "$udev" | grep -q 'SUBSYSTEMS=="pci"' || fail "udev pci"
+printf '%s\n' "$udev" | grep -q 'NAME="eth0"' || fail "udev eth0"
+if printf '%s\n' "$udev" | grep -q 'NAME="uplink'; then
+  fail "udev must not rename the USB uplink"
+fi
+
+link=$(render_station_link "$mac")
+printf '%s\n' "$link" | grep -qx "MACAddress=$mac" || fail "link mac"
+printf '%s\n' "$link" | grep -qx 'Name=eth0' || fail "link name"
+
+np=$(render_station_netplan "$mac" networkd)
+printf '%s\n' "$np" | grep -qx '  renderer: networkd' || fail "renderer"
+printf '%s\n' "$np" | awk '
+  $0 ~ /^    eth0:$/ { s="eth0" }
+  $0 ~ /^    uplink_/ { s="uplink" }
+  s=="eth0" && $0 ~ /192.168.33.1\/24/ { a=1 }
+  s=="eth0" && $0 ~ /dhcp4: false/ { d=1 }
+  s=="eth0" && $0 ~ /dhcp4: true/ { bad=1 }
+  s=="uplink" && $0 ~ /dhcp4: true/ { u=1 }
+  s=="uplink" && $0 ~ /route-metric: 50/ { m=1 }
+  $0 ~ /via:/ { gw=1 }
+  END { exit !(a && d && u && m && !bad && !gw) }
+' || fail "netplan shape"
+for glob in 'enx*' 'enp*u*' 'usb*' 'wwan*' 'wwx*' 'wwp*'; do
+  printf '%s\n' "$np" | grep -F -q "name: \"$glob\"" || fail "uplink glob $glob"
+done
+if render_station_netplan "$mac" nm >/dev/null 2>"$tmp/rend-err"; then
+  fail "bad renderer must fail"
+fi
+
+dns=$(render_station_dnsmasq)
+printf '%s\n' "$dns" | grep -qx 'interface=eth0' || fail "dnsmasq iface"
+printf '%s\n' "$dns" | grep -qx 'bind-dynamic' || fail "dnsmasq bind"
+printf '%s\n' "$dns" | grep -qx 'dhcp-range=192.168.33.100,192.168.33.180,255.255.255.0,12h' || fail "dnsmasq range"
+printf '%s\n' "$dns" | grep -qx 'dhcp-option=option:router,192.168.33.1' || fail "dnsmasq router"
+printf '%s\n' "$dns" | grep -qx 'port=0' || fail "dnsmasq dns off"
+
+wg=$(render_wg_uplink_dropin)
+printf '%s\n' "$wg" | grep -q 'ip -4 route show default' || fail "wg route check"
+printf '%s\n' "$wg" | grep -q '!= eth0' || fail "wg avoids eth0"
+
+apply=$(render_network_apply_script networkd "$mac")
+printf '%s\n' "$apply" | sh -n || fail "apply script syntax"
+printf '%s\n' "$apply" | grep -q 'renderer="networkd"' || fail "apply renderer"
+printf '%s\n' "$apply" | grep -q "mac=\"$mac\"" || fail "apply mac"
+printf '%s\n' "$apply" | grep -q '10.20.0.0/22' || fail "apply vpn subnet"
+printf '%s\n' "$apply" | grep -q 'systemctl restart dnsmasq' || fail "apply dnsmasq"
+if printf '%s\n' "$apply" | grep -q '@@'; then
+  fail "apply placeholder left behind"
+fi
+
+payload=$(render_network_payload "$mac" NetworkManager)
+printf '%s\n' "$payload" | sh -n || fail "payload syntax"
+printf '%s\n' "$payload" | grep -q '90-mediateca-station.yaml' || fail "payload netplan"
+printf '%s\n' "$payload" | grep -q '70-mediateca-nics.rules' || fail "payload udev"
+printf '%s\n' "$payload" | grep -q 'renderer: NetworkManager' || fail "payload renderer"
+printf '%s\n' "$payload" | grep -q "ATTR{address}==\"$mac\"" || fail "payload mac"
+
+mode_script=$(render_apply_mode_script "$mac")
+printf '%s\n' "$mode_script" | sh -n || fail "mode script syntax"
+printf '%s\n' "$mode_script" | grep -q "mac=\"$mac\"" || fail "mode mac"
+
+got=$(printf '%s\n' 'aa:bb:cc:dd:ee:10	pci	0	pci-0000:02:00.0' | select_onboard_mac)
+[ "$got" = "aa:bb:cc:dd:ee:10" ] || fail "single pci: $got"
+got=$(printf '%s\n' 'aa:bb:cc:dd:ee:20	pci	0	pci-0000:02:00.0' 'aa:bb:cc:dd:ee:10	pci	1	pci-0000:03:00.0' | select_onboard_mac)
+[ "$got" = "aa:bb:cc:dd:ee:10" ] || fail "onboard flag: $got"
+got=$(printf '%s\n' 'aa:bb:cc:dd:ee:20	pci	0	pci-0000:02:00.0' 'aa:bb:cc:dd:ee:10	pci	0	pci-0000:01:00.0' | select_onboard_mac 2>"$tmp/multi")
+[ "$got" = "aa:bb:cc:dd:ee:10" ] || fail "lowest path: $got"
+grep -q 'multiple PCI ethernet' "$tmp/multi" || fail "multiple pci warning"
+if printf '%s\n' 'aa:bb:cc:dd:ee:30	usb	0	usb-1-2' | select_onboard_mac >/dev/null 2>"$tmp/usb-err"; then
+  fail "usb nic must not be the RJ45"
+fi
+grep -q 'onboard RJ45 not found' "$tmp/usb-err" || fail "usb error text"
+got=$(printf '%s\n' 'AA:BB:CC:DD:EE:11	pci	0	pci-0000:01:00.0' 'aa:bb:cc:dd:ee:30	usb	1	usb-1-1' | select_onboard_mac)
+[ "$got" = "aa:bb:cc:dd:ee:11" ] || fail "normalize and ignore usb: $got"
+
+got=$(printf '%s\n' 'aa:bb:cc:dd:ee:01	pci	0	pci-0000:01:00.0' | sh -c "$(detect_onboard_mac_script)" -- --select)
+[ "$got" = "aa:bb:cc:dd:ee:01" ] || fail "detect script select: $got"
+
+[ "$(apk_copy_action 0 1)" = skip ] || fail "existing apk is skipped"
+[ "$(apk_copy_action 0 0)" = copy ] || fail "missing apk is copied"
+[ "$(apk_copy_action 1 1)" = copy ] || fail "force copies existing apk"
+[ "$(apk_skip_message 192.168.1.204)" = "192.168.1.204: /home/voxel/apk/voxel-debug.apk уже есть, копирование пропускается" ] || fail "skip message"
+
+parse_install_args -f "$tmp/inv"
+[ "$force_apk" = 1 ] || fail "force flag"
+[ "$inv" = "$tmp/inv" ] || fail "inventory after -f"
+parse_install_args "$tmp/inv" -f
+[ "$force_apk" = 1 ] || fail "force flag after inventory"
+[ "$inv" = "$tmp/inv" ] || fail "inventory before -f"
+parse_install_args "$tmp/inv"
+[ "$force_apk" = 0 ] || fail "force defaults off"
+set +e
+parse_install_args >/dev/null 2>"$tmp/usage"
+rc=$?
+set -e
+[ "$rc" = 2 ] || fail "usage status $rc"
+grep -q '\[-f\]' "$tmp/usage" || fail "usage text"
+set +e
+parse_install_args -x "$tmp/inv" >/dev/null 2>"$tmp/usage2"
+rc=$?
+set -e
+[ "$rc" = 2 ] || fail "unknown flag status $rc"
 
 echo "ok"

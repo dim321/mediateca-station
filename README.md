@@ -107,11 +107,17 @@ Default for new stations. No `/home/stream/bin/broadcast` on disk.
 
 1. Install `adb`, an NTP client (`chrony` or `systemd-timesyncd`), and the
    systemd unit as in [Mini-PC](#mini-pc). Fleet script
-   `deploy/install-stations.sh` also ensures `dnsmasq` and a WOL utility when
-   missing, and copies `deploy/voxel-debug.apk` from the repo to
+   `deploy/install-stations.sh` also ensures `dnsmasq`, WireGuard, and a WOL
+   utility when missing. It pins the onboard RJ45 to `eth0` at
+   `192.168.33.1/24` and serves Android TV DHCP on that interface
+   (`192.168.33.100`–`192.168.33.180`). A USB ethernet adapter or USB modem
+   keeps DHCP on any USB port; that link is the underlay for WireGuard into
+   `10.20.0.0/22`. If `/etc/wireguard/wg0.conf` is already present, the script
+   enables `wg-quick@wg0`. It copies `deploy/voxel-debug.apk` from the repo to
    `/home/voxel/apk/voxel-debug.apk` (mode `0644`, owned by `voxel`;
    `/home/voxel` gets `o+x` so `mediateca` can read it for `adb install`).
-   Hard-fail if the APK is missing in the repo. TVs may be offline at
+   If that file is already on the mini-PC, the copy is skipped. `-f` copies
+   it again. The repo APK is required only when a copy runs. TVs may be offline at
    install time — the script does **not** `adb install` onto TVs.
 2. When TVs join eth0 and Hub sends `fetch_screens`, station reports leases
    and installs the Voxel APK on each discovered TV if `com.voxel.mediastream`

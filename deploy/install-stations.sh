@@ -105,6 +105,466 @@ WantedBy=multi-user.target
 EOF
 }
 
+normalize_mac() {
+	local mac
+	mac=$(printf '%s\n' "${1:-}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')
+	case $mac in
+	[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f])
+		printf '%s\n' "$mac"
+		;;
+	*)
+		echo "invalid MAC" >&2
+		return 1
+		;;
+	esac
+}
+
+# stdin rows: mac<TAB>bus<TAB>onboard<TAB>path
+# bus is pci or usb. onboard is 1 when udev marks the NIC onboard.
+# Prints the RJ45 MAC. USB devices are never selected.
+select_onboard_mac() {
+	local best best_path onboard_mac onboard_count pci_count tab mac bus onboard path extra
+	best=""
+	best_path=""
+	onboard_mac=""
+	onboard_count=0
+	pci_count=0
+	tab=$(printf '\t')
+	while IFS=$tab read -r mac bus onboard path extra; do
+		[ -n "$mac" ] || continue
+		[ "$bus" = "pci" ] || continue
+		mac=$(normalize_mac "$mac") || continue
+		pci_count=$((pci_count + 1))
+		if [ "$onboard" = "1" ]; then
+			onboard_count=$((onboard_count + 1))
+			onboard_mac=$mac
+		fi
+		if [ -z "$best" ] || [ "$path" \< "$best_path" ]; then
+			best=$mac
+			best_path=$path
+		fi
+	done
+	if [ "$onboard_count" -eq 1 ]; then
+		printf '%s\n' "$onboard_mac"
+		return 0
+	fi
+	if [ "$pci_count" -eq 1 ]; then
+		printf '%s\n' "$best"
+		return 0
+	fi
+	if [ "$pci_count" -gt 1 ]; then
+		echo "multiple PCI ethernet devices; using $best ($best_path)" >&2
+		printf '%s\n' "$best"
+		return 0
+	fi
+	echo "onboard RJ45 not found" >&2
+	return 1
+}
+
+this_install_script() {
+	local dir
+	case $0 in
+	*install-stations.sh)
+		printf '%s\n' "$0"
+		return
+		;;
+	esac
+	dir=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
+	printf '%s\n' "$dir/install-stations.sh"
+}
+
+extract_function() {
+	local name file
+	name=$1
+	file=$(this_install_script)
+	awk -v fn="$name" '
+		$0 == fn "() {" { p = 1 }
+		p { print }
+		p && $0 == "}" { exit }
+	' "$file"
+}
+
+detect_onboard_mac_script() {
+	echo 'set -eu'
+	extract_function normalize_mac
+	echo
+	extract_function select_onboard_mac
+	echo
+	cat <<'EOF'
+if [ "${1:-}" = "--select" ]; then
+	select_onboard_mac
+	exit
+fi
+
+rows=$(mktemp)
+trap 'rm -f "$rows"' EXIT
+for n in /sys/class/net/*; do
+	[ -e "$n" ] || continue
+	iface=${n##*/}
+	[ "$iface" = "lo" ] && continue
+	[ -d "$n/wireless" ] && continue
+	[ -e "$n/phy80211" ] && continue
+	type=$(cat "$n/type" 2>/dev/null || true)
+	[ "$type" = "1" ] || continue
+	case $iface in
+	docker*|veth*|br-*|virbr*|wg*|tun*|tap*|tailscale*) continue ;;
+	esac
+	raw_mac=$(cat "$n/address" 2>/dev/null || true)
+	[ -n "$raw_mac" ] || continue
+	props=$(udevadm info -q property -p "$n" 2>/dev/null || true)
+	bus=$(printf '%s\n' "$props" | sed -n 's/^ID_BUS=//p' | head -n 1)
+	path=$(printf '%s\n' "$props" | sed -n 's/^ID_PATH=//p' | head -n 1)
+	[ -n "$path" ] || path=$iface
+	onboard=0
+	if printf '%s\n' "$props" | grep -q '^ID_NET_NAME_ONBOARD='; then
+		onboard=1
+	fi
+	if printf '%s\n' "$props" | grep -q '^DEVTYPE=wlan$'; then
+		continue
+	fi
+	dev=$(readlink -f "$n/device" 2>/dev/null || true)
+	case $dev in
+	*"/usb"[0-9]*) continue ;;
+	esac
+	[ "$bus" = "pci" ] || continue
+	printf '%s\t%s\t%s\t%s\n' "$raw_mac" "$bus" "$onboard" "$path" >>"$rows"
+done
+if ! mac=$(select_onboard_mac <"$rows"); then
+	exit 1
+fi
+printf '%s\n' "$mac"
+if systemctl is-active --quiet NetworkManager 2>/dev/null || systemctl is-enabled --quiet NetworkManager 2>/dev/null; then
+	printf '%s\n' NetworkManager
+else
+	printf '%s\n' networkd
+fi
+EOF
+}
+
+render_station_udev() {
+	local mac
+	mac=$(normalize_mac "$1") || return 1
+	cat <<EOF
+# Onboard RJ45. The USB uplink is matched in netplan and is not renamed.
+SUBSYSTEM=="net", ACTION=="add", SUBSYSTEMS=="pci", DRIVERS=="?*", ATTR{address}=="$mac", ATTR{type}=="1", NAME="eth0"
+EOF
+}
+
+render_station_link() {
+	local mac
+	mac=$(normalize_mac "$1") || return 1
+	cat <<EOF
+[Match]
+MACAddress=$mac
+Type=ether
+
+[Link]
+Name=eth0
+EOF
+}
+
+render_uplink_stanza() {
+	local id glob
+	id=$1
+	glob=$2
+	cat <<EOF
+    $id:
+      match:
+        name: "$glob"
+      dhcp4: true
+      dhcp6: false
+      optional: true
+      dhcp4-overrides:
+        route-metric: 50
+EOF
+}
+
+render_station_netplan() {
+	local mac renderer
+	mac=$(normalize_mac "$1") || return 1
+	renderer=$2
+	case $renderer in
+	networkd|NetworkManager) ;;
+	*)
+		echo "unexpected netplan renderer" >&2
+		return 1
+		;;
+	esac
+	{
+		cat <<EOF
+network:
+  version: 2
+  renderer: $renderer
+  ethernets:
+    # Onboard RJ45, television LAN. No default route: the USB uplink owns it.
+    eth0:
+      match:
+        macaddress: "$mac"
+      set-name: eth0
+      dhcp4: false
+      dhcp6: false
+      addresses:
+        - 192.168.33.1/24
+      optional: true
+EOF
+		# Any USB port. Predictable names change with the port (enp*u*),
+		# MAC names (enx*, wwx*) and modem names (wwan*, usb*, wwp*) do not
+		# pin a connector. DHCP here is the underlay for WireGuard 10.20.0.0/22.
+		render_uplink_stanza uplink_enx 'enx*'
+		render_uplink_stanza uplink_enp 'enp*u*'
+		render_uplink_stanza uplink_usb 'usb*'
+		render_uplink_stanza uplink_wwan 'wwan*'
+		render_uplink_stanza uplink_wwx 'wwx*'
+		render_uplink_stanza uplink_wwp 'wwp*'
+	}
+}
+
+render_station_dnsmasq() {
+	cat <<'EOF'
+# DHCP for Android TV on the onboard RJ45. DNS stays off.
+port=0
+bind-dynamic
+interface=eth0
+dhcp-authoritative
+dhcp-range=192.168.33.100,192.168.33.180,255.255.255.0,12h
+dhcp-option=option:router,192.168.33.1
+dhcp-leasefile=/var/lib/misc/dnsmasq.leases
+log-dhcp
+EOF
+}
+
+render_dnsmasq_lease_dropin() {
+	cat <<'EOF'
+[Service]
+ExecStartPost=/bin/sh -c 'if [ -f /var/lib/misc/dnsmasq.leases ]; then chgrp dnsmasq-leases /var/lib/misc/dnsmasq.leases; chmod 640 /var/lib/misc/dnsmasq.leases; fi'
+EOF
+}
+
+render_wg_uplink_dropin() {
+	cat <<'EOF'
+[Unit]
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# Handshake to the hub VPN (10.20.0.0/22) must leave via the USB uplink, not eth0.
+ExecStartPre=/bin/sh -c 'i=0; while [ "$i" -lt 60 ]; do line=$(ip -4 route show default | head -n 1); dev=; case $line in *" dev "*) rest=${line#* dev }; dev=${rest%% *};; esac; if [ -n "$dev" ] && [ "$dev" != eth0 ] && [ "$dev" != lo ]; then exit 0; fi; i=$((i+1)); sleep 1; done; echo "default route is not the USB uplink" >&2; exit 1'
+EOF
+}
+
+render_network_apply_script() {
+	local renderer mac
+	renderer=$1
+	mac=$(normalize_mac "$2") || return 1
+	case $renderer in
+	networkd|NetworkManager) ;;
+	*)
+		echo "unexpected netplan renderer" >&2
+		return 1
+		;;
+	esac
+	sed -e "s/@@RENDERER@@/$renderer/g" -e "s/@@MAC@@/$mac/g" <<'EOF'
+#!/bin/sh
+set -eu
+renderer="@@RENDERER@@"
+mac="@@MAC@@"
+
+echo "==> mediateca network apply mac=$mac renderer=$renderer"
+
+if [ -d /etc/cloud/cloud.cfg.d ]; then
+	printf '%s\n' 'network: {config: disabled}' > /etc/cloud/cloud.cfg.d/99-mediateca-disable-network.cfg
+fi
+
+if command -v update-initramfs >/dev/null 2>&1; then
+	update-initramfs -u || echo "warn: update-initramfs failed" >&2
+fi
+
+udevadm control --reload-rules
+for n in /sys/class/net/*; do
+	[ -e "$n/address" ] || continue
+	addr=$(cat "$n/address" 2>/dev/null || true)
+	if [ "$addr" = "$mac" ]; then
+		udevadm trigger --action=add "$n" || true
+	fi
+done
+udevadm settle || true
+
+mkdir -p /etc/netplan/off
+moved=""
+for f in /etc/netplan/*.yaml; do
+	[ -e "$f" ] || continue
+	base=${f##*/}
+	[ "$base" = "90-mediateca-station.yaml" ] && continue
+	mv -f "$f" "/etc/netplan/off/$base"
+	moved="$moved $base"
+	echo "netplan: moved $base aside"
+done
+
+restore_netplan() {
+	if [ -f /etc/netplan/90-mediateca-station.yaml ]; then
+		mv -f /etc/netplan/90-mediateca-station.yaml /etc/netplan/off/90-mediateca-station.yaml
+	fi
+	for base in $moved; do
+		if [ -f "/etc/netplan/off/$base" ]; then
+			mv -f "/etc/netplan/off/$base" "/etc/netplan/$base"
+		fi
+	done
+}
+
+if ! netplan generate; then
+	echo "netplan generate failed; restoring previous yaml" >&2
+	restore_netplan
+	exit 1
+fi
+
+	if [ "$renderer" = "networkd" ]; then
+		if ! systemctl enable --now systemd-networkd; then
+			echo "systemd-networkd failed; restoring previous yaml" >&2
+			restore_netplan
+			exit 1
+		fi
+	fi
+
+if ! netplan apply; then
+	echo "netplan apply failed; restoring previous yaml" >&2
+	restore_netplan
+	netplan apply || true
+	exit 1
+fi
+
+install -d -m 0755 /var/lib/misc
+if [ ! -f /var/lib/misc/dnsmasq.leases ]; then
+	: > /var/lib/misc/dnsmasq.leases
+fi
+chgrp dnsmasq-leases /var/lib/misc/dnsmasq.leases 2>/dev/null || true
+chmod 640 /var/lib/misc/dnsmasq.leases 2>/dev/null || true
+systemctl daemon-reload
+systemctl unmask dnsmasq
+systemctl enable dnsmasq
+systemctl restart dnsmasq
+
+if [ -f /etc/wireguard/wg0.conf ]; then
+	systemctl enable wg-quick@wg0 || echo "warn: could not enable wg-quick@wg0" >&2
+	systemctl restart wg-quick@wg0 || echo "warn: wg-quick@wg0 did not start" >&2
+else
+	echo "note: place /etc/wireguard/wg0.conf (AllowedIPs 10.20.0.0/22) so the client comes up via the USB uplink" >&2
+fi
+
+if systemctl is-enabled --quiet mediateca-station 2>/dev/null; then
+	systemctl restart mediateca-station || echo "warn: mediateca-station did not restart" >&2
+fi
+
+echo "network applied: eth0 192.168.33.1, USB uplink DHCP"
+EOF
+}
+
+render_apply_mode_script() {
+	local mac
+	mac=$(normalize_mac "$1") || return 1
+	sed -e "s/@@MAC@@/$mac/g" <<'EOF'
+set -eu
+mac="@@MAC@@"
+set -- ${SSH_CONNECTION:-}
+if [ $# -lt 3 ]; then
+	printf '%s\n' foreground
+	exit 0
+fi
+server_ip=$3
+iface=$(ip -4 -o addr show | awk -v ip="$server_ip" '{ split($4, a, "/"); if (a[1] == ip) { print $2; exit } }') || true
+if [ -z "$iface" ]; then
+	printf '%s\n' foreground
+	exit 0
+fi
+cur=$(cat "/sys/class/net/$iface/address" 2>/dev/null || true)
+if [ "$cur" = "$mac" ]; then
+	printf '%s\n' background
+else
+	printf '%s\n' foreground
+fi
+EOF
+}
+
+emit_quoted_file() {
+	local dest mode delim content
+	dest=$1
+	mode=$2
+	delim=$3
+	content=$4
+	if printf '%s\n' "$content" | grep -qx "$delim"; then
+		echo "delimiter collision: $delim" >&2
+		return 1
+	fi
+	printf '%s\n' "write_file $dest $mode <<'$delim'"
+	printf '%s\n' "$content"
+	printf '%s\n' "$delim"
+}
+
+render_network_payload() {
+	local mac renderer udev link np dns lease wg apply
+	mac=$(normalize_mac "$1") || return 1
+	renderer=$2
+	case $renderer in
+	networkd|NetworkManager) ;;
+	*)
+		echo "unexpected netplan renderer" >&2
+		return 1
+		;;
+	esac
+	udev=$(render_station_udev "$mac")
+	link=$(render_station_link "$mac")
+	np=$(render_station_netplan "$mac" "$renderer")
+	dns=$(render_station_dnsmasq)
+	lease=$(render_dnsmasq_lease_dropin)
+	wg=$(render_wg_uplink_dropin)
+	apply=$(render_network_apply_script "$renderer" "$mac")
+	cat <<'EOF'
+#!/bin/sh
+set -eu
+write_file() {
+	dest=$1
+	mode=$2
+	tmp=$(mktemp)
+	cat > "$tmp"
+	install -m "$mode" "$tmp" "$dest"
+	rm -f "$tmp"
+}
+mkdir -p /etc/udev/rules.d /etc/systemd/network /etc/netplan /etc/dnsmasq.d \
+	/etc/systemd/system/dnsmasq.service.d /etc/systemd/system/wg-quick@wg0.service.d \
+	/usr/local/sbin /var/lib/misc
+if ! command -v netplan >/dev/null 2>&1; then
+	export DEBIAN_FRONTEND=noninteractive
+	apt-get update
+	apt-get install -y netplan.io
+fi
+EOF
+	emit_quoted_file /etc/udev/rules.d/70-mediateca-nics.rules 0644 MEDIATECA_END_UDEV "$udev"
+	emit_quoted_file /etc/systemd/network/10-mediateca-eth0.link 0644 MEDIATECA_END_LINK "$link"
+	emit_quoted_file /etc/netplan/90-mediateca-station.yaml 0600 MEDIATECA_END_NETPLAN "$np"
+	emit_quoted_file /etc/dnsmasq.d/mediateca-tv.conf 0644 MEDIATECA_END_DNS "$dns"
+	emit_quoted_file /etc/systemd/system/dnsmasq.service.d/mediateca-leases.conf 0644 MEDIATECA_END_LEASE "$lease"
+	emit_quoted_file /etc/systemd/system/wg-quick@wg0.service.d/uplink.conf 0644 MEDIATECA_END_WG "$wg"
+	emit_quoted_file /usr/local/sbin/mediateca-apply-network 0755 MEDIATECA_END_APPLY "$apply"
+	cat <<'EOF'
+mode=${1:-foreground}
+case $mode in
+foreground|background) ;;
+*)
+	echo "bad apply mode" >&2
+	exit 1
+	;;
+esac
+if [ "$mode" = "background" ]; then
+	echo "warn: SSH is on the onboard RJ45; network apply is mediateca-net-apply" >&2
+	systemctl reset-failed mediateca-net-apply 2>/dev/null || true
+	if ! systemd-run --collect --unit=mediateca-net-apply /usr/local/sbin/mediateca-apply-network; then
+		nohup /usr/local/sbin/mediateca-apply-network >/var/log/mediateca-net-apply.log 2>&1 &
+	fi
+	exit 0
+fi
+/usr/local/sbin/mediateca-apply-network
+EOF
+}
+
 # Remote setup script: packages + dirs. Does not adb-install to TVs (may be offline).
 remote_setup_script() {
 	cat <<'EOF'
@@ -159,9 +619,16 @@ fi
 
 echo "==> deps: dnsmasq"
 if command -v dnsmasq >/dev/null 2>&1 || dpkg -s dnsmasq >/dev/null 2>&1; then
-	echo "ok: dnsmasq package present (not rewriting site config)"
+	echo "ok: dnsmasq package present"
 else
 	apt_install dnsmasq
+fi
+
+echo "==> deps: wireguard"
+if command -v wg >/dev/null 2>&1; then
+	echo "ok: wireguard"
+else
+	apt_install wireguard
 fi
 getent group dnsmasq-leases >/dev/null || groupadd --system dnsmasq-leases
 if [ -f /var/lib/misc/dnsmasq.leases ]; then
@@ -207,11 +674,90 @@ require_repo_apk() {
 	printf '%s\n' "$apk_src"
 }
 
+ensure_repo_apk() {
+	if [ -n "${repo_apk:-}" ]; then
+		printf '%s\n' "$repo_apk"
+		return 0
+	fi
+	repo_apk=$(require_repo_apk "$repo_root") || return 1
+	printf '%s\n' "$repo_apk"
+}
+
+parse_install_args() {
+	force_apk=0
+	inv=
+	while [ $# -gt 0 ]; do
+		case $1 in
+		-f)
+			force_apk=1
+			shift
+			;;
+		--)
+			shift
+			break
+			;;
+		-*)
+			echo "usage: $0 [-f] <inventory.tsv>" >&2
+			return 2
+			;;
+		*)
+			if [ -n "$inv" ]; then
+				echo "usage: $0 [-f] <inventory.tsv>" >&2
+				return 2
+			fi
+			inv=$1
+			shift
+			;;
+		esac
+	done
+	while [ $# -gt 0 ]; do
+		if [ -n "$inv" ]; then
+			echo "usage: $0 [-f] <inventory.tsv>" >&2
+			return 2
+		fi
+		case $1 in
+		-*)
+			echo "usage: $0 [-f] <inventory.tsv>" >&2
+			return 2
+			;;
+		esac
+		inv=$1
+		shift
+	done
+	if [ -z "$inv" ]; then
+		echo "usage: $0 [-f] <inventory.tsv>" >&2
+		return 2
+	fi
+	return 0
+}
+
+apk_copy_action() {
+	local force exists
+	force=$1
+	exists=$2
+	if [ "$force" = 1 ]; then
+		printf '%s\n' copy
+		return 0
+	fi
+	if [ "$exists" = 1 ]; then
+		printf '%s\n' skip
+		return 0
+	fi
+	printf '%s\n' copy
+}
+
+apk_skip_message() {
+	local ip
+	ip=$1
+	printf '%s\n' "$ip: $DEFAULT_VOXEL_APK уже есть, копирование пропускается"
+}
+
 install_one() {
 	ip=$1
 	token=$2
 	binpath=$3
 	apk_src=$4
+	apk_force=${5:-0}
 	ssh_opts="-o BatchMode=yes -o Port=${SSH_PORT}"
 
 	echo "==> $ip ($SSH_USER): setup"
@@ -234,13 +780,35 @@ install_one() {
 
 	echo "==> $ip ($SSH_USER): voxel apk"
 	stage=apk
-	if ! scp $ssh_opts "$apk_src" "${SSH_USER}@${ip}:/tmp/voxel-debug.apk.new"; then
-		echo "failed $ip $stage" >&2
-		return 1
+	apk_exists=0
+	if [ "$apk_force" != 1 ]; then
+		if ssh $ssh_opts "${SSH_USER}@${ip}" "sudo test -f $DEFAULT_VOXEL_APK"; then
+			apk_exists=1
+		else
+			ssh_rc=$?
+			if [ "$ssh_rc" -ne 1 ]; then
+				echo "failed $ip $stage" >&2
+				return 1
+			fi
+		fi
 	fi
-	if ! ssh $ssh_opts "${SSH_USER}@${ip}" "sudo install -d -m 0755 -o voxel -g voxel /home/voxel/apk && sudo chmod o+x /home/voxel && sudo install -m 0644 -o voxel -g voxel /tmp/voxel-debug.apk.new $DEFAULT_VOXEL_APK && rm -f /tmp/voxel-debug.apk.new"; then
-		echo "failed $ip $stage" >&2
-		return 1
+	if [ "$(apk_copy_action "$apk_force" "$apk_exists")" = skip ]; then
+		apk_skip_message "$ip"
+	else
+		if [ -z "$apk_src" ]; then
+			if ! apk_src=$(ensure_repo_apk); then
+				echo "failed $ip $stage" >&2
+				return 1
+			fi
+		fi
+		if ! scp $ssh_opts "$apk_src" "${SSH_USER}@${ip}:/tmp/voxel-debug.apk.new"; then
+			echo "failed $ip $stage" >&2
+			return 1
+		fi
+		if ! ssh $ssh_opts "${SSH_USER}@${ip}" "sudo install -d -m 0755 -o voxel -g voxel /home/voxel/apk && sudo chmod o+x /home/voxel && sudo install -m 0644 -o voxel -g voxel /tmp/voxel-debug.apk.new $DEFAULT_VOXEL_APK && rm -f /tmp/voxel-debug.apk.new"; then
+			echo "failed $ip $stage" >&2
+			return 1
+		fi
 	fi
 
 	echo "==> $ip ($SSH_USER): config"
@@ -302,15 +870,49 @@ install_one() {
 		return 1
 	fi
 
+	echo "==> $ip ($SSH_USER): network"
+	stage=network
+	local netinfo mac renderer apply_mode payload
+	if ! netinfo=$(detect_onboard_mac_script | ssh $ssh_opts "${SSH_USER}@${ip}" 'sudo bash -s'); then
+		echo "failed $ip $stage" >&2
+		return 1
+	fi
+	mac=$(printf '%s\n' "$netinfo" | sed -n '1p' | tr -d '[:space:]')
+	renderer=$(printf '%s\n' "$netinfo" | sed -n '2p' | tr -d '[:space:]')
+	if ! mac=$(normalize_mac "$mac"); then
+		echo "failed $ip $stage" >&2
+		return 1
+	fi
+	if ! apply_mode=$(render_apply_mode_script "$mac" | ssh $ssh_opts "${SSH_USER}@${ip}" 'bash -s'); then
+		echo "failed $ip $stage" >&2
+		return 1
+	fi
+	apply_mode=$(printf '%s\n' "$apply_mode" | tr -d '[:space:]')
+	case $apply_mode in
+	foreground|background) ;;
+	*)
+		echo "failed $ip $stage" >&2
+		return 1
+		;;
+	esac
+	payload=$(umask 077; mktemp "${TMPDIR:-/tmp}/mediateca-net.XXXXXX")
+	if ! render_network_payload "$mac" "$renderer" >"$payload"; then
+		rm -f "$payload"
+		echo "failed $ip $stage" >&2
+		return 1
+	fi
+	if ! ssh $ssh_opts "${SSH_USER}@${ip}" "sudo bash -s -- $apply_mode" <"$payload"; then
+		rm -f "$payload"
+		echo "failed $ip $stage" >&2
+		return 1
+	fi
+	rm -f "$payload"
+
 	echo "installed $ip"
 }
 
 main() {
-	if [ $# -lt 1 ]; then
-		echo "usage: $0 <inventory.tsv>" >&2
-		exit 2
-	fi
-	inv=$1
+	parse_install_args "$@" || exit $?
 	if [ ! -f "$inv" ]; then
 		echo "inventory file not found" >&2
 		exit 1
@@ -329,7 +931,11 @@ main() {
 
 	script_dir=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
 	repo_root=$(CDPATH= cd -- "$script_dir/.." && pwd)
-	apk_src=$(require_repo_apk "$repo_root") || exit 1
+	repo_apk=
+	apk_src=
+	if [ "$force_apk" = 1 ]; then
+		apk_src=$(ensure_repo_apk) || exit 1
+	fi
 	tmpbin=$(mktemp "${TMPDIR:-/tmp}/mediateca-station.XXXXXX")
 	trap 'rm -f "$tmpbin"' EXIT
 
@@ -340,7 +946,7 @@ main() {
 
 	failed=0
 	while IFS=$TAB read -r ip token; do
-		if ! install_one "$ip" "$token" "$tmpbin" "$apk_src"; then
+		if ! install_one "$ip" "$token" "$tmpbin" "$apk_src" "$force_apk"; then
 			failed=1
 		fi
 	done <<EOF
