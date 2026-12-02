@@ -20,7 +20,7 @@ fi
 grep -q abcdef "$tmp/err" && fail "token leaked into the error"
 
 cfg=$(render_config "abcdef")
-printf '%s\n' "$cfg" | grep -qx 'hub_base_url: "https://broadcast.mediateca.store"' || fail "hub url"
+printf '%s\n' "$cfg" | grep -qx "hub_base_url: \"$HUB_BASE_URL\"" || fail "hub url"
 printf '%s\n' "$cfg" | grep -qx 'agent_token: "abcdef"' || fail "token"
 if printf '%s\n' "$cfg" | grep -q '^screens:'; then
   fail "deploy config must not list screens"
@@ -41,6 +41,7 @@ if printf '%s\n' "$setup" | grep -q '/home/stream'; then
   fail "setup must not create /home/stream"
 fi
 printf '%s\n' "$setup" | grep -q 'chmod o+x /home/voxel' || fail "setup must make /home/voxel traversable for mediateca"
+printf '%s\n' "$setup" | grep -q 'install -d -m 0750 -o root -g mediateca /etc/mediateca-station' || fail "setup must make /etc/mediateca-station traversable by mediateca"
 
 fake_root=$(mktemp -d)
 mkdir -p "$fake_root/deploy"
@@ -53,10 +54,10 @@ got_apk=$(require_repo_apk "$fake_root") || fail "require_repo_apk with file"
 [ "$got_apk" = "$fake_root/deploy/voxel-debug.apk" ] || fail "apk path: $got_apk"
 rm -rf "$fake_root"
 
-hosts=$(printf '%s\n' '127.0.0.1 localhost' '1.2.3.4 broadcast.mediateca.store' | render_hosts_file)
+hosts=$(printf '%s\n' '127.0.0.1 localhost' "1.2.3.4 $HUB_HOSTNAME" | render_hosts_file)
 printf '%s\n' "$hosts" | grep -qx '127.0.0.1 localhost' || fail "localhost dropped"
-printf '%s\n' "$hosts" | grep -c 'broadcast.mediateca.store' | grep -qx 1 || fail "name count"
-printf '%s\n' "$hosts" | grep -qx '192.168.100.250 broadcast.mediateca.store' || fail "hub line"
+printf '%s\n' "$hosts" | grep -c "$HUB_HOSTNAME" | grep -qx 1 || fail "name count"
+printf '%s\n' "$hosts" | grep -qx "$HUB_HOSTS_IP $HUB_HOSTNAME" || fail "hub line"
 
 unit=$(render_unit)
 printf '%s\n' "$unit" | grep -qx 'User=mediateca' || fail "user"

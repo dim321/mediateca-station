@@ -41,7 +41,7 @@ sudo useradd --system --create-home --home-dir /var/lib/mediateca-station mediat
 sudo groupadd --system dnsmasq-leases
 sudo usermod -a -G dnsmasq-leases mediateca
 sudo install -d -m 0700 -o mediateca -g mediateca /var/lib/mediateca-station
-sudo install -d -m 0750 /etc/mediateca-station
+sudo install -d -m 0750 -o root -g mediateca /etc/mediateca-station
 ```
 
 Write `/etc/mediateca-station/config.yaml` and `chmod 0600` it. The process

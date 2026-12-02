@@ -1,11 +1,16 @@
 #!/bin/sh
 set -eu
 
-HUB_HOSTNAME=broadcast.mediateca.store
-HUB_HOSTS_IP=192.168.100.250
-HUB_BASE_URL=https://broadcast.mediateca.store
+# HUB_HOSTNAME=broadcast.mediateca.store
+# HUB_HOSTS_IP=192.168.100.250
+# HUB_BASE_URL=https://broadcast.mediateca.store
+HUB_HOSTNAME=mediamodus.ru
+# HUB_HOSTS_IP=95.170.176.130
+HUB_HOSTS_IP=10.20.0.1
+HUB_BASE_URL=https://mediamodus.ru
 SSH_USER=voxel
-SSH_PORT=5956
+# SSH_PORT=5956
+SSH_PORT=22
 TAB=$(printf '\t')
 DEFAULT_VOXEL_APK=/home/voxel/apk/voxel-debug.apk
 REPO_VOXEL_APK_REL=deploy/voxel-debug.apk
@@ -185,7 +190,7 @@ fi
 usermod -a -G dnsmasq-leases mediateca 2>/dev/null || true
 install -d -m 0700 -o mediateca -g mediateca /var/lib/mediateca-station
 install -d -m 0700 -o mediateca -g mediateca /var/lib/mediateca-station/fifo
-install -d -m 0750 /etc/mediateca-station
+install -d -m 0750 -o root -g mediateca /etc/mediateca-station
 # APK under voxel home; mediateca must traverse home and read the file (adb install).
 install -d -m 0755 -o voxel -g voxel /home/voxel/apk
 chmod o+x /home/voxel
