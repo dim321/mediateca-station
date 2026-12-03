@@ -43,6 +43,7 @@ fi
 printf '%s\n' "$setup" | grep -q 'chmod o+x /home/voxel' || fail "setup must make /home/voxel traversable for mediateca"
 printf '%s\n' "$setup" | grep -q 'install -d -m 0750 -o root -g mediateca /etc/mediateca-station' || fail "setup must make /etc/mediateca-station traversable by mediateca"
 printf '%s\n' "$setup" | grep -q 'apt_install wireguard' || fail "setup must install wireguard"
+printf '%s\n' "$setup" | grep -qx 'export LC_ALL=C.UTF-8' || fail "setup must pin locale"
 
 fake_root=$(mktemp -d)
 mkdir -p "$fake_root/deploy"
@@ -106,6 +107,7 @@ printf '%s\n' "$dns" | grep -qx 'bind-dynamic' || fail "dnsmasq bind"
 printf '%s\n' "$dns" | grep -qx 'dhcp-range=192.168.33.100,192.168.33.180,255.255.255.0,12h' || fail "dnsmasq range"
 printf '%s\n' "$dns" | grep -qx 'dhcp-option=option:router,192.168.33.1' || fail "dnsmasq router"
 printf '%s\n' "$dns" | grep -qx 'port=0' || fail "dnsmasq dns off"
+printf '%s\n' "$dns" | grep -qx 'dhcp-hostsfile=/etc/dnsmasq.static' || fail "dnsmasq static hosts"
 
 wg=$(render_wg_uplink_dropin)
 printf '%s\n' "$wg" | grep -q 'ip -4 route show default' || fail "wg route check"
@@ -113,10 +115,17 @@ printf '%s\n' "$wg" | grep -q '!= eth0' || fail "wg avoids eth0"
 
 apply=$(render_network_apply_script networkd "$mac")
 printf '%s\n' "$apply" | sh -n || fail "apply script syntax"
+printf '%s\n' "$apply" | grep -qx 'export LC_ALL=C.UTF-8' || fail "apply must pin locale"
 printf '%s\n' "$apply" | grep -q 'renderer="networkd"' || fail "apply renderer"
 printf '%s\n' "$apply" | grep -q "mac=\"$mac\"" || fail "apply mac"
 printf '%s\n' "$apply" | grep -q '10.20.0.0/22' || fail "apply vpn subnet"
+restart_at=$(printf '%s\n' "$apply" | grep -n 'systemctl restart wg-quick@wg0' | head -n 1 | cut -d: -f1)
+enable_at=$(printf '%s\n' "$apply" | grep -n 'sudo systemctl enable wg-quick@wg0' | head -n 1 | cut -d: -f1)
+[ -n "$restart_at" ] && [ -n "$enable_at" ] || fail "wg start and enable"
+[ "$restart_at" -lt "$enable_at" ] || fail "wg enable must follow start"
 printf '%s\n' "$apply" | grep -q 'systemctl restart dnsmasq' || fail "apply dnsmasq"
+printf '%s\n' "$apply" | grep -q 'chown mediateca:mediateca /etc/dnsmasq.static' || fail "apply static file"
+printf '%s\n' "$apply" | grep -q 'systemctl enable --now mediateca-dnsmasq-reload.path' || fail "apply static reload"
 if printf '%s\n' "$apply" | grep -q '@@'; then
   fail "apply placeholder left behind"
 fi

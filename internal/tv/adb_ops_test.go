@@ -61,6 +61,39 @@ func subslice(haystack, needle []string) bool {
 	return false
 }
 
+func TestAndroidTVReadsCharacteristics(t *testing.T) {
+	r := &recRunner{out: []byte("nosdcard,tv\n")}
+	d := &Device{Serial: "192.168.33.182:5555", Runner: r}
+	ok, err := d.AndroidTV(context.Background())
+	if err != nil || !ok {
+		t.Fatalf("ok=%v err=%v", ok, err)
+	}
+	if !r.hasSubslice("connect", "192.168.33.182:5555") || !r.hasSubslice("getprop", "ro.build.characteristics") {
+		t.Fatalf("%v", r.calls)
+	}
+}
+
+func TestAndroidTVRejectsClosedPort(t *testing.T) {
+	r := &recRunner{err: errors.New("connection refused")}
+	d := &Device{Serial: "192.168.33.168:5555", Runner: r}
+	ok, err := d.AndroidTV(context.Background())
+	if err != nil || ok {
+		t.Fatalf("ok=%v err=%v", ok, err)
+	}
+	if r.hasSubslice("getprop", "ro.build.characteristics") {
+		t.Fatalf("probed a host that did not connect: %v", r.calls)
+	}
+}
+
+func TestAndroidTVRejectsNonTV(t *testing.T) {
+	r := &recRunner{out: []byte("tablet\n")}
+	d := &Device{Serial: "192.168.33.50:5555", Runner: r}
+	ok, err := d.AndroidTV(context.Background())
+	if err != nil || ok {
+		t.Fatalf("ok=%v err=%v", ok, err)
+	}
+}
+
 func TestWakeUsesKeyevent(t *testing.T) {
 	r := &recRunner{}
 	d := &Device{Serial: "192.168.33.182:5555", Runner: r, MAC: "78:53:33:4b:2c:29"}

@@ -298,12 +298,15 @@ the existing play reporter). Air from cache continues.
 
 Hub sends `fetch_screens` with `screen_id: null` and empty `params`. The
 operator starts screen discovery on the Hub. Station does not start VLC or a
-screen stream for this command. It reads active DHCP leases, posts
-`command_results` with MAC/IP pairs, and for each discovered IP tries
-`adb connect <ip>:5555` then installs `voxel_apk` if
-`com.voxel.mediastream` is missing (`pm path`). ADB/install failures are
-logged and do not fail the discovery result. Static DHCP (`dnsmasq.static`)
-is left to site admins — station does not rewrite it.
+screen stream for this command. It reads active DHCP leases and keeps a
+client only when `adb connect <ip>:5555` works and
+`ro.build.characteristics` contains `tv`. A router or any other host on
+the television LAN is left out of `command_results`. For each Android TV
+it installs `voxel_apk` if `com.voxel.mediastream` is missing (`pm path`).
+ADB/install failures are logged and do not fail the discovery result.
+Each Android TV is pinned in `/etc/dnsmasq.static` as `mac,ip`
+when that address is not already reserved. dnsmasq reads the file with
+`dhcp-hostsfile` and reloads it when the file changes.
 
 The process needs read access to `/var/lib/misc/dnsmasq.leases`. Do not run
 the agent as root for this file. Do not make the lease file world-readable

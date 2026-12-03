@@ -86,6 +86,12 @@ type Agent struct {
 	// ensureDiscoveredTV installs Voxel APK on a TV found by fetch_screens (ip without :port).
 	// Nil uses adb against ip:5555. Failures are logged; they do not fail discovery.
 	ensureDiscoveredTV func(ctx context.Context, ip, apk string) error
+	// isAndroidTV reports whether a DHCP client is an Android TV.
+	// Nil probes adb at ip:5555. A negative result drops the lease from fetch_screens.
+	isAndroidTV func(ctx context.Context, ip string) (bool, error)
+	// pinStaticDHCP records an Android TV in the dnsmasq hosts file.
+	// Nil writes /etc/dnsmasq.static. Failures are logged and do not fail discovery.
+	pinStaticDHCP func(mac, ip string) error
 
 	stateMu      sync.RWMutex
 	doneMu       sync.Mutex
@@ -417,6 +423,8 @@ func (a *Agent) runCommands(ctx context.Context, cmds []hub.Command) {
 		if cmd.Type == "fetch_screens" {
 			res := commands.FetchScreens(cmd, a.leaseFile.Active, a.now())
 			if res.OK && res.Result != nil {
+				res.Result.Screens = a.keepAndroidTVs(ctx, res.Result.Screens)
+				a.pinAndroidTVStatic(res.Result.Screens)
 				a.ensureVoxelOnScreens(ctx, res.Result.Screens)
 			}
 			results = append(results, res)
@@ -449,6 +457,61 @@ func commandIDs(results []hub.CommandResult) []string {
 		ids[i] = res.CommandID
 	}
 	return ids
+}
+
+func (a *Agent) keepAndroidTVs(ctx context.Context, screens []hub.ScreenEndpoint) []hub.ScreenEndpoint {
+	probe := a.isAndroidTV
+	if probe == nil {
+		probe = defaultIsAndroidTV
+	}
+	kept := make([]hub.ScreenEndpoint, 0, len(screens))
+	for _, screen := range screens {
+		if screen.IPAddress == "" {
+			continue
+		}
+		ok, err := probe(ctx, screen.IPAddress)
+		if err != nil || !ok {
+			if err != nil {
+				a.log.Info("fetch_screens skip non-android-tv", "ip", screen.IPAddress, "mac", screen.MACAddress, "err", err.Error())
+			} else {
+				a.log.Info("fetch_screens skip non-android-tv", "ip", screen.IPAddress, "mac", screen.MACAddress)
+			}
+			continue
+		}
+		kept = append(kept, screen)
+	}
+	return kept
+}
+
+func defaultIsAndroidTV(ctx context.Context, ip string) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	serial := ip
+	if !strings.Contains(ip, ":") {
+		serial = net.JoinHostPort(ip, "5555")
+	}
+	d := &tv.Device{Serial: serial, Runner: tv.ExecRunner{}}
+	return d.AndroidTV(ctx)
+}
+
+func (a *Agent) pinAndroidTVStatic(screens []hub.ScreenEndpoint) {
+	pin := a.pinStaticDHCP
+	if pin == nil {
+		pin = defaultPinStaticDHCP
+	}
+	for _, screen := range screens {
+		if screen.MACAddress == "" || screen.IPAddress == "" {
+			continue
+		}
+		if err := pin(screen.MACAddress, screen.IPAddress); err != nil {
+			a.log.Error("fetch_screens static dhcp", "ip", screen.IPAddress, "mac", screen.MACAddress, "err", err.Error())
+		}
+	}
+}
+
+func defaultPinStaticDHCP(mac, ip string) error {
+	_, err := leases.EnsureStatic(leases.DefaultStaticPath, mac, ip)
+	return err
 }
 
 func (a *Agent) ensureVoxelOnScreens(ctx context.Context, screens []hub.ScreenEndpoint) {

@@ -68,6 +68,30 @@ func (d *Device) Connect(ctx context.Context) error {
 	return d.runner().Run(ctx, "adb", "connect", d.Serial)
 }
 
+// AndroidTV reports whether the device is an Android TV.
+// A host that refuses adb, or whose ro.build.characteristics does not
+// include the tv token, is not one. That result is (false, nil).
+func (d *Device) AndroidTV(ctx context.Context) (bool, error) {
+	if err := d.Connect(ctx); err != nil {
+		return false, nil
+	}
+	out, err := d.runner().RunOut(ctx, "adb", "-s", d.Serial, "shell", "getprop", "ro.build.characteristics")
+	if err != nil {
+		return false, nil
+	}
+	return androidTVCharacteristics(string(out)), nil
+}
+
+func androidTVCharacteristics(raw string) bool {
+	raw = strings.TrimSpace(raw)
+	for _, part := range strings.Split(raw, ",") {
+		if strings.EqualFold(strings.TrimSpace(part), "tv") {
+			return true
+		}
+	}
+	return false
+}
+
 func (d *Device) wolFn() func(string) error {
 	if d.WOL != nil {
 		return d.WOL

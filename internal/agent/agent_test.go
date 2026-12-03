@@ -188,6 +188,8 @@ func newTestAgent(t *testing.T, cfg config.File, h *fakeHub, p *fakePlayer) (*Ag
 	if err != nil {
 		t.Fatal(err)
 	}
+	a.isAndroidTV = func(context.Context, string) (bool, error) { return true, nil }
+	a.pinStaticDHCP = func(string, string) error { return nil }
 	return a, &buf
 }
 
@@ -614,6 +616,53 @@ func TestFetchScreensEnsuresVoxelAPK(t *testing.T) {
 	}
 	if !a.commandAlreadyDone("cmd_apk") {
 		t.Fatal("fetch should still be marked done")
+	}
+}
+
+func TestFetchScreensSkipsNonAndroidTV(t *testing.T) {
+	dir := t.TempDir()
+	h := &fakeHub{}
+	cfg := voxelTestCfg(dir)
+	a, buf := newTestAgent(t, cfg, h, &fakePlayer{})
+	a.cmdExec = &fakeCmdExec{}
+	a.leaseFile.Read = func(string) ([]byte, error) {
+		return []byte("0 aa:bb:cc:dd:ee:01 192.168.33.182 living-room *\n0 11:22:33:44:55:66 192.168.33.168 router *\n"), nil
+	}
+	var ensured []string
+	var pinned []string
+	a.isAndroidTV = func(ctx context.Context, ip string) (bool, error) {
+		return ip == "192.168.33.182", nil
+	}
+	a.pinStaticDHCP = func(mac, ip string) error {
+		pinned = append(pinned, mac+" "+ip)
+		return nil
+	}
+	a.ensureDiscoveredTV = func(ctx context.Context, ip, apk string) error {
+		ensured = append(ensured, ip)
+		return nil
+	}
+	a.runCommands(context.Background(), []hub.Command{stationFetch("cmd_filter")})
+	h.mu.Lock()
+	posted := append([]hub.CommandResult(nil), h.commandResults...)
+	h.mu.Unlock()
+	if len(posted) != 1 || !posted[0].OK || posted[0].Result == nil || len(posted[0].Result.Screens) != 1 {
+		t.Fatalf("%+v", posted)
+	}
+	got := posted[0].Result.Screens[0]
+	if got.IPAddress != "192.168.33.182" || got.MACAddress != "aa:bb:cc:dd:ee:01" {
+		t.Fatalf("%+v", got)
+	}
+	if len(ensured) != 1 || ensured[0] != "192.168.33.182" {
+		t.Fatalf("ensured %v", ensured)
+	}
+	if len(pinned) != 1 || pinned[0] != "aa:bb:cc:dd:ee:01 192.168.33.182" {
+		t.Fatalf("pinned %v", pinned)
+	}
+	if strings.Contains(buf.String(), "192.168.33.168") && strings.Contains(buf.String(), "ensure voxel apk") {
+		t.Fatalf("router was treated as a tv: %s", buf.String())
+	}
+	if !strings.Contains(buf.String(), "skip non-android-tv") || !strings.Contains(buf.String(), "192.168.33.168") {
+		t.Fatalf("log %s", buf.String())
 	}
 }
 

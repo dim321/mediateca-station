@@ -329,7 +329,34 @@ dhcp-authoritative
 dhcp-range=192.168.33.100,192.168.33.180,255.255.255.0,12h
 dhcp-option=option:router,192.168.33.1
 dhcp-leasefile=/var/lib/misc/dnsmasq.leases
+# Android TV reservations. One line per host: mac,ip. Re-read on SIGHUP.
+dhcp-hostsfile=/etc/dnsmasq.static
 log-dhcp
+EOF
+}
+
+render_dnsmasq_reload_service() {
+	cat <<'EOF'
+[Unit]
+Description=Tell dnsmasq to reread Android TV reservations
+
+[Service]
+Type=oneshot
+ExecStart=/bin/systemctl kill -s HUP dnsmasq.service
+EOF
+}
+
+render_dnsmasq_reload_path() {
+	cat <<'EOF'
+[Unit]
+Description=Reload dnsmasq when Android TV reservations change
+
+[Path]
+PathChanged=/etc/dnsmasq.static
+Unit=mediateca-dnsmasq-reload.service
+
+[Install]
+WantedBy=multi-user.target
 EOF
 }
 
@@ -366,6 +393,10 @@ render_network_apply_script() {
 	sed -e "s/@@RENDERER@@/$renderer/g" -e "s/@@MAC@@/$mac/g" <<'EOF'
 #!/bin/sh
 set -eu
+# SSH forwards the operator locale (ru_RU.UTF-8). The image only has C.UTF-8,
+# and perl in update-initramfs / update-rc.d warns on every LC_* category.
+export LC_ALL=C.UTF-8
+export LANG=C.UTF-8
 renderer="@@RENDERER@@"
 mac="@@MAC@@"
 
@@ -438,14 +469,20 @@ if [ ! -f /var/lib/misc/dnsmasq.leases ]; then
 fi
 chgrp dnsmasq-leases /var/lib/misc/dnsmasq.leases 2>/dev/null || true
 chmod 640 /var/lib/misc/dnsmasq.leases 2>/dev/null || true
+if [ ! -f /etc/dnsmasq.static ]; then
+	: > /etc/dnsmasq.static
+fi
+chown mediateca:mediateca /etc/dnsmasq.static
+chmod 644 /etc/dnsmasq.static
 systemctl daemon-reload
 systemctl unmask dnsmasq
 systemctl enable dnsmasq
 systemctl restart dnsmasq
+systemctl enable --now mediateca-dnsmasq-reload.path || echo "warn: dnsmasq static reload path not enabled" >&2
 
 if [ -f /etc/wireguard/wg0.conf ]; then
-	systemctl enable wg-quick@wg0 || echo "warn: could not enable wg-quick@wg0" >&2
 	systemctl restart wg-quick@wg0 || echo "warn: wg-quick@wg0 did not start" >&2
+	sudo systemctl enable wg-quick@wg0 || echo "warn: could not enable wg-quick@wg0" >&2
 else
 	echo "note: place /etc/wireguard/wg0.conf (AllowedIPs 10.20.0.0/22) so the client comes up via the USB uplink" >&2
 fi
@@ -500,7 +537,7 @@ emit_quoted_file() {
 }
 
 render_network_payload() {
-	local mac renderer udev link np dns lease wg apply
+	local mac renderer udev link np dns lease reloadSvc reloadPath wg apply
 	mac=$(normalize_mac "$1") || return 1
 	renderer=$2
 	case $renderer in
@@ -515,11 +552,15 @@ render_network_payload() {
 	np=$(render_station_netplan "$mac" "$renderer")
 	dns=$(render_station_dnsmasq)
 	lease=$(render_dnsmasq_lease_dropin)
+	reloadSvc=$(render_dnsmasq_reload_service)
+	reloadPath=$(render_dnsmasq_reload_path)
 	wg=$(render_wg_uplink_dropin)
 	apply=$(render_network_apply_script "$renderer" "$mac")
 	cat <<'EOF'
 #!/bin/sh
 set -eu
+export LC_ALL=C.UTF-8
+export LANG=C.UTF-8
 write_file() {
 	dest=$1
 	mode=$2
@@ -542,6 +583,8 @@ EOF
 	emit_quoted_file /etc/netplan/90-mediateca-station.yaml 0600 MEDIATECA_END_NETPLAN "$np"
 	emit_quoted_file /etc/dnsmasq.d/mediateca-tv.conf 0644 MEDIATECA_END_DNS "$dns"
 	emit_quoted_file /etc/systemd/system/dnsmasq.service.d/mediateca-leases.conf 0644 MEDIATECA_END_LEASE "$lease"
+	emit_quoted_file /etc/systemd/system/mediateca-dnsmasq-reload.service 0644 MEDIATECA_END_RELOAD "$reloadSvc"
+	emit_quoted_file /etc/systemd/system/mediateca-dnsmasq-reload.path 0644 MEDIATECA_END_RELOAD_PATH "$reloadPath"
 	emit_quoted_file /etc/systemd/system/wg-quick@wg0.service.d/uplink.conf 0644 MEDIATECA_END_WG "$wg"
 	emit_quoted_file /usr/local/sbin/mediateca-apply-network 0755 MEDIATECA_END_APPLY "$apply"
 	cat <<'EOF'
@@ -569,6 +612,8 @@ EOF
 remote_setup_script() {
 	cat <<'EOF'
 set -eu
+export LC_ALL=C.UTF-8
+export LANG=C.UTF-8
 
 apt_install() {
 	pkg=$1
