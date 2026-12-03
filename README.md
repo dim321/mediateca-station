@@ -300,7 +300,7 @@ Hub sends `fetch_screens` with `screen_id: null` and empty `params`. The
 operator starts screen discovery on the Hub. Station does not start VLC or a
 screen stream for this command. It reads active DHCP leases and keeps a
 client only when `adb connect <ip>:5555` works and
-`ro.build.characteristics` contains `tv`. A router or any other host on
+`ro.build.characteristics` contains `tv` or `mbx`. A router or any other host on
 the television LAN is left out of `command_results`. For each Android TV
 it installs `voxel_apk` if `com.voxel.mediastream` is missing (`pm path`).
 ADB/install failures are logged and do not fail the discovery result.

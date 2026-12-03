@@ -177,7 +177,11 @@ func newAgent(cfg config.File, h Hub, p Player, log *slog.Logger) (*Agent, error
 			ChunkSize: cfg.ChunkSize,
 			Log:       log,
 			NewTV: func(serial string) air.TV {
-				return tv.NewAgent(serial)
+				return tv.ScreenPlayer{
+					Agent: tv.NewAgent(serial),
+					Dev:   &tv.Device{Serial: serial, Runner: tv.ExecRunner{}},
+					Log:   log,
+				}
 			},
 			MediaPath: a.cache.Path,
 			StreamURL: func(screenID int) string {
@@ -1129,18 +1133,44 @@ func (a *Agent) tvHealthClient(screenID int) health.ScreenClient {
 	if !ok {
 		return nil
 	}
-	return &tvScreenClient{tv: tv.NewAgent(serial)}
+	return &tvScreenClient{
+		player: tv.ScreenPlayer{
+			Agent: tv.NewAgent(serial),
+			Dev:   &tv.Device{Serial: serial, Runner: tv.ExecRunner{}},
+			Log:   a.log,
+		},
+		streamURL: func() string {
+			u, ok := a.streamURL(screenID)
+			if !ok {
+				return ""
+			}
+			return u
+		},
+		log:      a.log,
+		screenID: screenID,
+	}
 }
 
 type tvScreenClient struct {
-	tv *tv.Agent
+	player    tv.ScreenPlayer
+	streamURL func() string
+	log       *slog.Logger
+	screenID  int
 }
 
 func (c *tvScreenClient) Status(ctx context.Context) (health.TvStatus, error) {
-	st, err := c.tv.Status(ctx)
+	st, err := c.player.Agent.Status(ctx)
 	return health.TvStatus{Playing: st.Playing}, err
 }
 
 func (c *tvScreenClient) RestartStream(ctx context.Context) error {
-	return c.tv.RestartStream(ctx)
+	url := ""
+	if c.streamURL != nil {
+		url = c.streamURL()
+	}
+	err := c.player.Recover(ctx, url, 300)
+	if err != nil && c.log != nil {
+		c.log.Error("player recover", "screen_id", c.screenID, "err", err.Error())
+	}
+	return err
 }

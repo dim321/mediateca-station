@@ -73,6 +73,15 @@ func TestAndroidTVReadsCharacteristics(t *testing.T) {
 	}
 }
 
+func TestAndroidTVAcceptsMediaBox(t *testing.T) {
+	r := &recRunner{out: []byte("mbx,nosdcard\n")}
+	d := &Device{Serial: "192.168.33.114:5555", Runner: r}
+	ok, err := d.AndroidTV(context.Background())
+	if err != nil || !ok {
+		t.Fatalf("ok=%v err=%v", ok, err)
+	}
+}
+
 func TestAndroidTVRejectsClosedPort(t *testing.T) {
 	r := &recRunner{err: errors.New("connection refused")}
 	d := &Device{Serial: "192.168.33.168:5555", Runner: r}

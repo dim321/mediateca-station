@@ -73,7 +73,7 @@ FIFO (этап A): `{fifo_dir}/stream_{port}.ts`; запись из `air.Control
 - **Путь APK на ПК:** `voxel_apk` (деплой копирует в `/home/voxel/apk/voxel-debug.apk`, если файла там нет; `-f` перезаписывает; `0644`, владелец `voxel`, `/home/voxel` с `o+x` для чтения `mediateca`).
 - **HTTP API** на `:8989`: status / start_stream / restart_stream / stop (`internal/tv/agent.go`).
 - **Install мини-ПК:** копирует APK на диск; **не** делает `adb install` на ТВ (ТВ могут быть offline).
-- **`fetch_screens`:** после чтения leases станция оставляет только Android TV (`adb connect` и `ro.build.characteristics` содержит `tv`). Роутер и прочие DHCP-клиенты в список экранов и на хаб не попадают. Найденный ТВ, чей IP ещё не записан в `/etc/dnsmasq.static`, дописывается туда строкой `mac,ip`. На оставшихся ТВ — `pm path`; если пакета нет — `adb install -r` с локального `voxel_apk`. Ошибки ADB не роняют discovery.
+- **`fetch_screens`:** после чтения leases станция оставляет только Android TV (`adb connect` и `ro.build.characteristics` содержит `tv` или `mbx`). Роутер и прочие DHCP-клиенты в список экранов и на хаб не попадают. Найденный ТВ, чей IP ещё не записан в `/etc/dnsmasq.static`, дописывается туда строкой `mac,ip`. На оставшихся ТВ — `pm path`; если пакета нет — `adb install -r` с локального `voxel_apk`. Ошибки ADB не роняют discovery.
 
 ### 2.6. NTP-клиент (chrony или systemd-timesyncd)
 

@@ -70,7 +70,7 @@ func (d *Device) Connect(ctx context.Context) error {
 
 // AndroidTV reports whether the device is an Android TV.
 // A host that refuses adb, or whose ro.build.characteristics does not
-// include the tv token, is not one. That result is (false, nil).
+// include the tv or mbx token, is not one. That result is (false, nil).
 func (d *Device) AndroidTV(ctx context.Context) (bool, error) {
 	if err := d.Connect(ctx); err != nil {
 		return false, nil
@@ -85,7 +85,8 @@ func (d *Device) AndroidTV(ctx context.Context) (bool, error) {
 func androidTVCharacteristics(raw string) bool {
 	raw = strings.TrimSpace(raw)
 	for _, part := range strings.Split(raw, ",") {
-		if strings.EqualFold(strings.TrimSpace(part), "tv") {
+		token := strings.TrimSpace(part)
+		if strings.EqualFold(token, "tv") || strings.EqualFold(token, "mbx") {
 			return true
 		}
 	}
@@ -172,6 +173,19 @@ func (d *Device) InstallAPK(ctx context.Context, apk string) error {
 
 func (d *Device) LaunchMain(ctx context.Context) error {
 	return d.runner().Run(ctx, "adb", "-s", d.Serial, "shell", "am", "start", "-n", mainActivity)
+}
+
+// LaunchPlayback opens MainActivity with the channel URL. The service on :8989
+// cannot start the activity on some boxes; adb can.
+func (d *Device) LaunchPlayback(ctx context.Context, streamURL string, bufferMs int) error {
+	if err := d.Connect(ctx); err != nil {
+		return err
+	}
+	return d.runner().Run(ctx, "adb", "-s", d.Serial, "shell", "am", "start",
+		"-n", mainActivity,
+		"--es", "url", streamURL,
+		"--ei", "buffer_ms", strconv.Itoa(bufferMs),
+	)
 }
 
 // PackageInstalled reports whether pkg is present on the device (adb pm path).
