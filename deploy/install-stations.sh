@@ -367,15 +367,46 @@ ExecStartPost=/bin/sh -c 'if [ -f /var/lib/misc/dnsmasq.leases ]; then chgrp dns
 EOF
 }
 
+render_wg_uplink_wait() {
+	cat <<'EOF'
+#!/bin/sh
+# Default route must leave via the USB uplink. systemd would expand $ and %
+# inside ExecStartPre, so this check lives in its own file.
+tries=${MEDIATECA_WG_UPLINK_TRIES:-60}
+i=0
+while [ "$i" -lt "$tries" ]; do
+	line=$(ip -4 route show default | head -n 1)
+	dev=
+	case $line in
+	*" dev "*)
+		rest=${line#* dev }
+		dev=${rest%% *}
+		;;
+	esac
+	if [ -n "$dev" ] && [ "$dev" != eth0 ] && [ "$dev" != lo ]; then
+		exit 0
+	fi
+	i=$((i + 1))
+	sleep 1
+done
+echo "default route is not the USB uplink" >&2
+exit 1
+EOF
+}
+
 render_wg_uplink_dropin() {
 	cat <<'EOF'
 [Unit]
 After=network-online.target
 Wants=network-online.target
+# USB DHCP or a modem can appear after the first minute. Keep retrying.
+StartLimitIntervalSec=0
 
 [Service]
+Restart=on-failure
+RestartSec=10
 # Handshake to the hub VPN (10.20.0.0/22) must leave via the USB uplink, not eth0.
-ExecStartPre=/bin/sh -c 'i=0; while [ "$i" -lt 60 ]; do line=$(ip -4 route show default | head -n 1); dev=; case $line in *" dev "*) rest=${line#* dev }; dev=${rest%% *};; esac; if [ -n "$dev" ] && [ "$dev" != eth0 ] && [ "$dev" != lo ]; then exit 0; fi; i=$((i+1)); sleep 1; done; echo "default route is not the USB uplink" >&2; exit 1'
+ExecStartPre=/usr/local/sbin/mediateca-wg-wait-uplink
 EOF
 }
 
@@ -401,6 +432,16 @@ renderer="@@RENDERER@@"
 mac="@@MAC@@"
 
 echo "==> mediateca network apply mac=$mac renderer=$renderer"
+
+# The install SSH session arrives through wg0. Drop a failed unit's restart
+# job before it can tear the tunnel down and cut that session.
+systemctl daemon-reload
+if [ -f /etc/wireguard/wg0.conf ] && ip link show wg0 >/dev/null 2>&1; then
+	if ! systemctl is-active --quiet wg-quick@wg0; then
+		systemctl stop wg-quick@wg0 || true
+		systemctl reset-failed wg-quick@wg0 || true
+	fi
+fi
 
 if [ -d /etc/cloud/cloud.cfg.d ]; then
 	printf '%s\n' 'network: {config: disabled}' > /etc/cloud/cloud.cfg.d/99-mediateca-disable-network.cfg
@@ -481,8 +522,12 @@ systemctl restart dnsmasq
 systemctl enable --now mediateca-dnsmasq-reload.path || echo "warn: dnsmasq static reload path not enabled" >&2
 
 if [ -f /etc/wireguard/wg0.conf ]; then
-	systemctl restart wg-quick@wg0 || echo "warn: wg-quick@wg0 did not start" >&2
-	sudo systemctl enable wg-quick@wg0 || echo "warn: could not enable wg-quick@wg0" >&2
+	systemctl enable wg-quick@wg0 || echo "warn: could not enable wg-quick@wg0" >&2
+	if ip link show wg0 >/dev/null 2>&1; then
+		echo "note: wg0 is already up; leaving the tunnel in place" >&2
+	else
+		systemctl restart wg-quick@wg0 || echo "warn: wg-quick@wg0 did not start" >&2
+	fi
 else
 	echo "note: place /etc/wireguard/wg0.conf (AllowedIPs 10.20.0.0/22) so the client comes up via the USB uplink" >&2
 fi
@@ -537,7 +582,7 @@ emit_quoted_file() {
 }
 
 render_network_payload() {
-	local mac renderer udev link np dns lease reloadSvc reloadPath wg apply
+	local mac renderer udev link np dns lease reloadSvc reloadPath wgWait wg apply
 	mac=$(normalize_mac "$1") || return 1
 	renderer=$2
 	case $renderer in
@@ -554,6 +599,7 @@ render_network_payload() {
 	lease=$(render_dnsmasq_lease_dropin)
 	reloadSvc=$(render_dnsmasq_reload_service)
 	reloadPath=$(render_dnsmasq_reload_path)
+	wgWait=$(render_wg_uplink_wait)
 	wg=$(render_wg_uplink_dropin)
 	apply=$(render_network_apply_script "$renderer" "$mac")
 	cat <<'EOF'
@@ -585,6 +631,7 @@ EOF
 	emit_quoted_file /etc/systemd/system/dnsmasq.service.d/mediateca-leases.conf 0644 MEDIATECA_END_LEASE "$lease"
 	emit_quoted_file /etc/systemd/system/mediateca-dnsmasq-reload.service 0644 MEDIATECA_END_RELOAD "$reloadSvc"
 	emit_quoted_file /etc/systemd/system/mediateca-dnsmasq-reload.path 0644 MEDIATECA_END_RELOAD_PATH "$reloadPath"
+	emit_quoted_file /usr/local/sbin/mediateca-wg-wait-uplink 0755 MEDIATECA_END_WG_WAIT "$wgWait"
 	emit_quoted_file /etc/systemd/system/wg-quick@wg0.service.d/uplink.conf 0644 MEDIATECA_END_WG "$wg"
 	emit_quoted_file /usr/local/sbin/mediateca-apply-network 0755 MEDIATECA_END_APPLY "$apply"
 	cat <<'EOF'

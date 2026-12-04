@@ -110,8 +110,33 @@ printf '%s\n' "$dns" | grep -qx 'port=0' || fail "dnsmasq dns off"
 printf '%s\n' "$dns" | grep -qx 'dhcp-hostsfile=/etc/dnsmasq.static' || fail "dnsmasq static hosts"
 
 wg=$(render_wg_uplink_dropin)
-printf '%s\n' "$wg" | grep -q 'ip -4 route show default' || fail "wg route check"
-printf '%s\n' "$wg" | grep -q '!= eth0' || fail "wg avoids eth0"
+printf '%s\n' "$wg" | grep -qx 'ExecStartPre=/usr/local/sbin/mediateca-wg-wait-uplink' || fail "wg exec"
+if printf '%s\n' "$wg" | grep -q 'mediateca-wg-release'; then
+  fail "wg drop-in must not tear down an existing tunnel"
+fi
+if printf '%s\n' "$wg" | grep -q '[%$]'; then
+  fail "wg drop-in must not contain systemd expansions"
+fi
+printf '%s\n' "$wg" | grep -qx 'StartLimitIntervalSec=0' || fail "wg retries without limit"
+printf '%s\n' "$wg" | grep -qx 'Restart=on-failure' || fail "wg restarts after a missed uplink"
+
+wait_script=$(render_wg_uplink_wait)
+printf '%s\n' "$wait_script" | sh -n || fail "wg wait syntax"
+printf '%s\n' "$wait_script" > "$tmp/wg-wait"
+chmod +x "$tmp/wg-wait"
+mkdir -p "$tmp/bin"
+cat > "$tmp/bin/ip" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$FAKE_ROUTE"
+EOF
+chmod +x "$tmp/bin/ip"
+FAKE_ROUTE='default via 10.0.0.1 dev enxaabbccddee metric 50' PATH="$tmp/bin:$PATH" MEDIATECA_WG_UPLINK_TRIES=1 "$tmp/wg-wait" || fail "usb route must pass"
+if FAKE_ROUTE='default via 192.168.33.1 dev eth0 proto static' PATH="$tmp/bin:$PATH" MEDIATECA_WG_UPLINK_TRIES=1 "$tmp/wg-wait" >/dev/null 2>&1; then
+  fail "eth0 route must not start wg"
+fi
+if FAKE_ROUTE='' PATH="$tmp/bin:$PATH" MEDIATECA_WG_UPLINK_TRIES=1 "$tmp/wg-wait" >/dev/null 2>&1; then
+  fail "missing route must not start wg"
+fi
 
 apply=$(render_network_apply_script networkd "$mac")
 printf '%s\n' "$apply" | sh -n || fail "apply script syntax"
@@ -120,9 +145,15 @@ printf '%s\n' "$apply" | grep -q 'renderer="networkd"' || fail "apply renderer"
 printf '%s\n' "$apply" | grep -q "mac=\"$mac\"" || fail "apply mac"
 printf '%s\n' "$apply" | grep -q '10.20.0.0/22' || fail "apply vpn subnet"
 restart_at=$(printf '%s\n' "$apply" | grep -n 'systemctl restart wg-quick@wg0' | head -n 1 | cut -d: -f1)
-enable_at=$(printf '%s\n' "$apply" | grep -n 'sudo systemctl enable wg-quick@wg0' | head -n 1 | cut -d: -f1)
+enable_at=$(printf '%s\n' "$apply" | grep -n 'systemctl enable wg-quick@wg0' | head -n 1 | cut -d: -f1)
 [ -n "$restart_at" ] && [ -n "$enable_at" ] || fail "wg start and enable"
-[ "$restart_at" -lt "$enable_at" ] || fail "wg enable must follow start"
+[ "$enable_at" -lt "$restart_at" ] || fail "wg enable must happen even when start is skipped"
+printf '%s\n' "$apply" | grep -q 'ip link show wg0' || fail "wg must notice an existing tunnel"
+printf '%s\n' "$apply" | grep -q 'leaving the tunnel in place' || fail "wg must keep an existing tunnel"
+printf '%s\n' "$apply" | grep -q 'systemctl is-active --quiet wg-quick@wg0' || fail "wg must not stop an active tunnel"
+if printf '%s\n' "$apply" | grep -q 'wg-quick down'; then
+  fail "apply must not bring wg0 down"
+fi
 printf '%s\n' "$apply" | grep -q 'systemctl restart dnsmasq' || fail "apply dnsmasq"
 printf '%s\n' "$apply" | grep -q 'chown mediateca:mediateca /etc/dnsmasq.static' || fail "apply static file"
 printf '%s\n' "$apply" | grep -q 'systemctl enable --now mediateca-dnsmasq-reload.path' || fail "apply static reload"
@@ -136,6 +167,10 @@ printf '%s\n' "$payload" | grep -q '90-mediateca-station.yaml' || fail "payload 
 printf '%s\n' "$payload" | grep -q '70-mediateca-nics.rules' || fail "payload udev"
 printf '%s\n' "$payload" | grep -q 'renderer: NetworkManager' || fail "payload renderer"
 printf '%s\n' "$payload" | grep -q "ATTR{address}==\"$mac\"" || fail "payload mac"
+printf '%s\n' "$payload" | grep -q '/usr/local/sbin/mediateca-wg-wait-uplink 0755' || fail "payload wg wait"
+if printf '%s\n' "$payload" | grep -q 'mediateca-wg-release'; then
+  fail "payload must not install wg release"
+fi
 
 mode_script=$(render_apply_mode_script "$mac")
 printf '%s\n' "$mode_script" | sh -n || fail "mode script syntax"
