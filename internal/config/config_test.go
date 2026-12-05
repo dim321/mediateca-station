@@ -69,6 +69,25 @@ func TestLoadRejectsGroupReadableFile(t *testing.T) {
 	}
 }
 
+func TestLoadDeviceKindOptional(t *testing.T) {
+	body := validYAML + "    device_kind: mediabox\n"
+	cfg, err := Load(writeConfig(t, body, 0o600))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Screens) != 1 || cfg.Screens[0].DeviceKind != DeviceKindMediabox {
+		t.Fatalf("%+v", cfg.Screens)
+	}
+}
+
+func TestLoadRejectsInvalidDeviceKind(t *testing.T) {
+	body := validYAML + "    device_kind: phone\n"
+	_, err := Load(writeConfig(t, body, 0o600))
+	if err == nil || !strings.Contains(err.Error(), "device_kind") {
+		t.Fatalf("err=%v", err)
+	}
+}
+
 func TestLoadRejectsInvalidFields(t *testing.T) {
 	cases := []struct {
 		name string

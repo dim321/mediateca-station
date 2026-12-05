@@ -21,6 +21,7 @@ type Screen struct {
 	ADBSerial   string `json:"adb_serial"`
 	MAC         string `json:"mac"`
 	StreamPort  int    `json:"stream_port"`
+	DeviceKind  string `json:"device_kind,omitempty"`
 }
 
 type TVMonitor struct {
@@ -43,9 +44,14 @@ type Telemetry struct {
 }
 
 type StationTelemetry struct {
-	UptimeSeconds int    `json:"uptime_seconds"`
-	PackageETag   string `json:"package_etag"`
-	BroadcastOK   bool   `json:"broadcast_ok"`
+	UptimeSeconds    int     `json:"uptime_seconds"`
+	PackageETag      string  `json:"package_etag"`
+	BroadcastOK      bool    `json:"broadcast_ok"`
+	AgentVersion     string  `json:"agent_version,omitempty"`
+	BroadcastError   *string `json:"broadcast_error,omitempty"`
+	DiskFreeBytes    *int64  `json:"disk_free_bytes,omitempty"`
+	CacheReadyCount  *int    `json:"cache_ready_count,omitempty"`
+	CacheWantedCount *int    `json:"cache_wanted_count,omitempty"`
 }
 
 type ScreenTelemetry struct {
@@ -58,6 +64,8 @@ type ScreenTelemetry struct {
 	StreamPort       int     `json:"stream_port"`
 	BroadcastClients int     `json:"broadcast_clients"`
 	LastError        *string `json:"last_error"`
+	BufferMs         *int    `json:"buffer_ms,omitempty"`
+	DeviceKind       string  `json:"device_kind,omitempty"`
 }
 
 type Command struct {

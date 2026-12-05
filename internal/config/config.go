@@ -10,11 +10,17 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+const (
+	DeviceKindTV       = "tv"
+	DeviceKindMediabox = "mediabox"
+)
+
 type Screen struct {
 	ScreenID   int
 	ADBSerial  string
 	StreamPort int
 	MAC        string
+	DeviceKind string // optional: "tv" | "mediabox"
 }
 
 type File struct {
@@ -112,6 +118,7 @@ type screenYAML struct {
 	ADBSerial  string `yaml:"adb_serial"`
 	StreamPort int    `yaml:"stream_port"`
 	MAC        string `yaml:"mac"`
+	DeviceKind string `yaml:"device_kind"`
 }
 
 func Load(path string) (File, error) {
@@ -253,6 +260,9 @@ func (f *File) validate(doc fileYAML) error {
 				return fmt.Errorf("duplicate stream_port %d", screen.StreamPort)
 			}
 			seenPorts[screen.StreamPort] = struct{}{}
+		}
+		if screen.DeviceKind != "" && screen.DeviceKind != DeviceKindTV && screen.DeviceKind != DeviceKindMediabox {
+			return fmt.Errorf("device_kind must be tv or mediabox")
 		}
 		f.Screens = append(f.Screens, Screen(screen))
 	}
