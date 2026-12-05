@@ -231,6 +231,40 @@ func TestWakefulnessAwake(t *testing.T) {
 	}
 }
 
+func TestWakefulnessConnectsBeforeDumpsys(t *testing.T) {
+	r := &recRunner{out: []byte("mWakefulness=Awake\n")}
+	serial := "10.20.0.4:5555"
+	d := &Device{Serial: serial, Runner: r}
+	got, err := d.Wakefulness(context.Background())
+	if err != nil || got != "Awake" {
+		t.Fatalf("got %q err=%v", got, err)
+	}
+	if len(r.calls) < 2 {
+		t.Fatalf("calls %v", r.calls)
+	}
+	if !subslice(r.calls[0], []string{"adb", "connect", serial}) {
+		t.Fatalf("want connect first, got %v", r.calls)
+	}
+	if !subslice(r.calls[1], []string{"adb", "-s", serial, "shell", "dumpsys", "power"}) {
+		t.Fatalf("want dumpsys second, got %v", r.calls)
+	}
+}
+
+func TestWakefulnessConnectError(t *testing.T) {
+	r := &recRunner{err: errors.New("device offline")}
+	d := &Device{Serial: "1.2.3.4:5555", Runner: r}
+	got, err := d.Wakefulness(context.Background())
+	if err == nil || got != "" {
+		t.Fatalf("got %q err=%v", got, err)
+	}
+	if !r.hasSubslice("connect", "1.2.3.4:5555") {
+		t.Fatalf("%v", r.calls)
+	}
+	if r.hasSubslice("dumpsys", "power") {
+		t.Fatalf("dumpsys after connect fail: %v", r.calls)
+	}
+}
+
 func TestWakefulnessAsleep(t *testing.T) {
 	r := &recRunner{out: []byte("mWakefulness=Asleep\n")}
 	d := &Device{Serial: "1.2.3.4:5555", Runner: r}

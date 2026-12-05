@@ -129,6 +129,9 @@ func (d *Device) Wake(ctx context.Context) error {
 // Empty string and nil error if the token is absent from dumpsys output.
 // ADB/runner failures return ("", err).
 func (d *Device) Wakefulness(ctx context.Context) (string, error) {
+	if err := d.Connect(ctx); err != nil {
+		return "", err
+	}
 	out, err := d.runner().RunOut(ctx, "adb", "-s", d.Serial, "shell", "dumpsys", "power")
 	if err != nil {
 		return "", err
