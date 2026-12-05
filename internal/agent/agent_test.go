@@ -7,10 +7,13 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -189,6 +192,8 @@ func newTestAgent(t *testing.T, cfg config.File, h *fakeHub, p *fakePlayer) (*Ag
 	if err != nil {
 		t.Fatal(err)
 	}
+	a.isAndroidTV = func(context.Context, string) (bool, error) { return true, nil }
+	a.pinStaticDHCP = func(string, string) error { return nil }
 	return a, &buf
 }
 
@@ -618,6 +623,53 @@ func TestFetchScreensEnsuresVoxelAPK(t *testing.T) {
 	}
 }
 
+func TestFetchScreensSkipsNonAndroidTV(t *testing.T) {
+	dir := t.TempDir()
+	h := &fakeHub{}
+	cfg := voxelTestCfg(dir)
+	a, buf := newTestAgent(t, cfg, h, &fakePlayer{})
+	a.cmdExec = &fakeCmdExec{}
+	a.leaseFile.Read = func(string) ([]byte, error) {
+		return []byte("0 aa:bb:cc:dd:ee:01 192.168.33.182 living-room *\n0 11:22:33:44:55:66 192.168.33.168 router *\n"), nil
+	}
+	var ensured []string
+	var pinned []string
+	a.isAndroidTV = func(ctx context.Context, ip string) (bool, error) {
+		return ip == "192.168.33.182", nil
+	}
+	a.pinStaticDHCP = func(mac, ip string) error {
+		pinned = append(pinned, mac+" "+ip)
+		return nil
+	}
+	a.ensureDiscoveredTV = func(ctx context.Context, ip, apk string) error {
+		ensured = append(ensured, ip)
+		return nil
+	}
+	a.runCommands(context.Background(), []hub.Command{stationFetch("cmd_filter")})
+	h.mu.Lock()
+	posted := append([]hub.CommandResult(nil), h.commandResults...)
+	h.mu.Unlock()
+	if len(posted) != 1 || !posted[0].OK || posted[0].Result == nil || len(posted[0].Result.Screens) != 1 {
+		t.Fatalf("%+v", posted)
+	}
+	got := posted[0].Result.Screens[0]
+	if got.IPAddress != "192.168.33.182" || got.MACAddress != "aa:bb:cc:dd:ee:01" {
+		t.Fatalf("%+v", got)
+	}
+	if len(ensured) != 1 || ensured[0] != "192.168.33.182" {
+		t.Fatalf("ensured %v", ensured)
+	}
+	if len(pinned) != 1 || pinned[0] != "aa:bb:cc:dd:ee:01 192.168.33.182" {
+		t.Fatalf("pinned %v", pinned)
+	}
+	if strings.Contains(buf.String(), "192.168.33.168") && strings.Contains(buf.String(), "ensure voxel apk") {
+		t.Fatalf("router was treated as a tv: %s", buf.String())
+	}
+	if !strings.Contains(buf.String(), "skip non-android-tv") || !strings.Contains(buf.String(), "192.168.33.168") {
+		t.Fatalf("log %s", buf.String())
+	}
+}
+
 func TestFetchScreensSkipsEnsureWithoutVoxelAPK(t *testing.T) {
 	dir := t.TempDir()
 	h := &fakeHub{}
@@ -964,6 +1016,74 @@ func TestLocalYAMLIgnoresHubWiring(t *testing.T) {
 	if len(a.screens()) != 1 || a.screens()[0].ScreenID != 7 {
 		t.Fatalf("screens %+v", a.screens())
 	}
+}
+
+func TestHealthRecoverLaunchesMissingActivity(t *testing.T) {
+	var hits atomic.Int32
+	var started string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/api/start_stream" {
+			started = r.URL.Query().Get("url")
+			_, _ = w.Write([]byte(`{"ok":true}`))
+			return
+		}
+		if hits.Add(1) == 1 {
+			_, _ = w.Write([]byte(`{"playing":false,"url":"","buffer_ms":0}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"playing":false,"url":"http://192.168.33.1:8091/","buffer_ms":300}`))
+	}))
+	defer srv.Close()
+	runner := &adbCallRunner{}
+	c := &tvScreenClient{
+		player: tv.ScreenPlayer{
+			Agent: &tv.Agent{BaseURL: srv.URL, HTTP: srv.Client()},
+			Dev:   &tv.Device{Serial: "192.168.33.114:5555", Runner: runner},
+		},
+		streamURL: func() string { return "http://192.168.33.1:8091/" },
+		screenID:  5,
+	}
+	if err := c.RestartStream(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if started != "http://192.168.33.1:8091/" || !runner.saw("--es", "url", "http://192.168.33.1:8091/", "--ei", "buffer_ms", "300") {
+		t.Fatalf("started=%q calls=%v", started, runner.calls)
+	}
+}
+
+type adbCallRunner struct {
+	calls [][]string
+}
+
+func (r *adbCallRunner) Run(_ context.Context, argv ...string) error {
+	r.calls = append(r.calls, append([]string{}, argv...))
+	return nil
+}
+
+func (r *adbCallRunner) RunOut(context.Context, ...string) ([]byte, error) {
+	return nil, nil
+}
+
+func (r *adbCallRunner) saw(parts ...string) bool {
+	for _, call := range r.calls {
+		if len(parts) > len(call) {
+			continue
+		}
+		for i := 0; i <= len(call)-len(parts); i++ {
+			ok := true
+			for j := range parts {
+				if call[i+j] != parts[j] {
+					ok = false
+					break
+				}
+			}
+			if ok {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func ptrPkg(pkg hub.Package) *hub.Package { return &pkg }

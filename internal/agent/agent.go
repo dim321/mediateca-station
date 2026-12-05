@@ -86,6 +86,12 @@ type Agent struct {
 	// ensureDiscoveredTV installs Voxel APK on a TV found by fetch_screens (ip without :port).
 	// Nil uses adb against ip:5555. Failures are logged; they do not fail discovery.
 	ensureDiscoveredTV func(ctx context.Context, ip, apk string) error
+	// isAndroidTV reports whether a DHCP client is an Android TV.
+	// Nil probes adb at ip:5555. A negative result drops the lease from fetch_screens.
+	isAndroidTV func(ctx context.Context, ip string) (bool, error)
+	// pinStaticDHCP records an Android TV in the dnsmasq hosts file.
+	// Nil writes /etc/dnsmasq.static. Failures are logged and do not fail discovery.
+	pinStaticDHCP func(mac, ip string) error
 	// Test seams for screenTelemetry (nil = production defaults).
 	wakefulnessFn func(ctx context.Context, serial string) (string, error)
 	reachableFn   func(ctx context.Context, serial string) bool
@@ -175,7 +181,11 @@ func newAgent(cfg config.File, h Hub, p Player, log *slog.Logger) (*Agent, error
 			ChunkSize: cfg.ChunkSize,
 			Log:       log,
 			NewTV: func(serial string) air.TV {
-				return tv.NewAgent(serial)
+				return tv.ScreenPlayer{
+					Agent: tv.NewAgent(serial),
+					Dev:   &tv.Device{Serial: serial, Runner: tv.ExecRunner{}},
+					Log:   log,
+				}
 			},
 			MediaPath: a.cache.Path,
 			StreamURL: func(screenID int) string {
@@ -421,6 +431,8 @@ func (a *Agent) runCommands(ctx context.Context, cmds []hub.Command) {
 		if cmd.Type == "fetch_screens" {
 			res := commands.FetchScreens(cmd, a.leaseFile.Active, a.now())
 			if res.OK && res.Result != nil {
+				res.Result.Screens = a.keepAndroidTVs(ctx, res.Result.Screens)
+				a.pinAndroidTVStatic(res.Result.Screens)
 				a.ensureVoxelOnScreens(ctx, res.Result.Screens)
 			}
 			results = append(results, res)
@@ -453,6 +465,61 @@ func commandIDs(results []hub.CommandResult) []string {
 		ids[i] = res.CommandID
 	}
 	return ids
+}
+
+func (a *Agent) keepAndroidTVs(ctx context.Context, screens []hub.ScreenEndpoint) []hub.ScreenEndpoint {
+	probe := a.isAndroidTV
+	if probe == nil {
+		probe = defaultIsAndroidTV
+	}
+	kept := make([]hub.ScreenEndpoint, 0, len(screens))
+	for _, screen := range screens {
+		if screen.IPAddress == "" {
+			continue
+		}
+		ok, err := probe(ctx, screen.IPAddress)
+		if err != nil || !ok {
+			if err != nil {
+				a.log.Info("fetch_screens skip non-android-tv", "ip", screen.IPAddress, "mac", screen.MACAddress, "err", err.Error())
+			} else {
+				a.log.Info("fetch_screens skip non-android-tv", "ip", screen.IPAddress, "mac", screen.MACAddress)
+			}
+			continue
+		}
+		kept = append(kept, screen)
+	}
+	return kept
+}
+
+func defaultIsAndroidTV(ctx context.Context, ip string) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	serial := ip
+	if !strings.Contains(ip, ":") {
+		serial = net.JoinHostPort(ip, "5555")
+	}
+	d := &tv.Device{Serial: serial, Runner: tv.ExecRunner{}}
+	return d.AndroidTV(ctx)
+}
+
+func (a *Agent) pinAndroidTVStatic(screens []hub.ScreenEndpoint) {
+	pin := a.pinStaticDHCP
+	if pin == nil {
+		pin = defaultPinStaticDHCP
+	}
+	for _, screen := range screens {
+		if screen.MACAddress == "" || screen.IPAddress == "" {
+			continue
+		}
+		if err := pin(screen.MACAddress, screen.IPAddress); err != nil {
+			a.log.Error("fetch_screens static dhcp", "ip", screen.IPAddress, "mac", screen.MACAddress, "err", err.Error())
+		}
+	}
+}
+
+func defaultPinStaticDHCP(mac, ip string) error {
+	_, err := leases.EnsureStatic(leases.DefaultStaticPath, mac, ip)
+	return err
 }
 
 func (a *Agent) ensureVoxelOnScreens(ctx context.Context, screens []hub.ScreenEndpoint) {
@@ -1098,18 +1165,44 @@ func (a *Agent) tvHealthClient(screenID int) health.ScreenClient {
 	if !ok {
 		return nil
 	}
-	return &tvScreenClient{tv: tv.NewAgent(serial)}
+	return &tvScreenClient{
+		player: tv.ScreenPlayer{
+			Agent: tv.NewAgent(serial),
+			Dev:   &tv.Device{Serial: serial, Runner: tv.ExecRunner{}},
+			Log:   a.log,
+		},
+		streamURL: func() string {
+			u, ok := a.streamURL(screenID)
+			if !ok {
+				return ""
+			}
+			return u
+		},
+		log:      a.log,
+		screenID: screenID,
+	}
 }
 
 type tvScreenClient struct {
-	tv *tv.Agent
+	player    tv.ScreenPlayer
+	streamURL func() string
+	log       *slog.Logger
+	screenID  int
 }
 
 func (c *tvScreenClient) Status(ctx context.Context) (health.TvStatus, error) {
-	st, err := c.tv.Status(ctx)
+	st, err := c.player.Agent.Status(ctx)
 	return health.TvStatus{Playing: st.Playing}, err
 }
 
 func (c *tvScreenClient) RestartStream(ctx context.Context) error {
-	return c.tv.RestartStream(ctx)
+	url := ""
+	if c.streamURL != nil {
+		url = c.streamURL()
+	}
+	err := c.player.Recover(ctx, url, 300)
+	if err != nil && c.log != nil {
+		c.log.Error("player recover", "screen_id", c.screenID, "err", err.Error())
+	}
+	return err
 }

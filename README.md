@@ -41,7 +41,7 @@ sudo useradd --system --create-home --home-dir /var/lib/mediateca-station mediat
 sudo groupadd --system dnsmasq-leases
 sudo usermod -a -G dnsmasq-leases mediateca
 sudo install -d -m 0700 -o mediateca -g mediateca /var/lib/mediateca-station
-sudo install -d -m 0750 /etc/mediateca-station
+sudo install -d -m 0750 -o root -g mediateca /etc/mediateca-station
 ```
 
 Write `/etc/mediateca-station/config.yaml` and `chmod 0600` it. The process
@@ -107,11 +107,17 @@ Default for new stations. No `/home/stream/bin/broadcast` on disk.
 
 1. Install `adb`, an NTP client (`chrony` or `systemd-timesyncd`), and the
    systemd unit as in [Mini-PC](#mini-pc). Fleet script
-   `deploy/install-stations.sh` also ensures `dnsmasq` and a WOL utility when
-   missing, and copies `deploy/voxel-debug.apk` from the repo to
+   `deploy/install-stations.sh` also ensures `dnsmasq`, WireGuard, and a WOL
+   utility when missing. It pins the onboard RJ45 to `eth0` at
+   `192.168.33.1/24` and serves Android TV DHCP on that interface
+   (`192.168.33.100`–`192.168.33.180`). A USB ethernet adapter or USB modem
+   keeps DHCP on any USB port; that link is the underlay for WireGuard into
+   `10.20.0.0/22`. If `/etc/wireguard/wg0.conf` is already present, the script
+   enables `wg-quick@wg0`. It copies `deploy/voxel-debug.apk` from the repo to
    `/home/voxel/apk/voxel-debug.apk` (mode `0644`, owned by `voxel`;
    `/home/voxel` gets `o+x` so `mediateca` can read it for `adb install`).
-   Hard-fail if the APK is missing in the repo. TVs may be offline at
+   If that file is already on the mini-PC, the copy is skipped. `-f` copies
+   it again. The repo APK is required only when a copy runs. TVs may be offline at
    install time — the script does **not** `adb install` onto TVs.
 2. When TVs join eth0 and Hub sends `fetch_screens`, station reports leases
    and installs the Voxel APK on each discovered TV if `com.voxel.mediastream`
@@ -292,12 +298,15 @@ the existing play reporter). Air from cache continues.
 
 Hub sends `fetch_screens` with `screen_id: null` and empty `params`. The
 operator starts screen discovery on the Hub. Station does not start VLC or a
-screen stream for this command. It reads active DHCP leases, posts
-`command_results` with MAC/IP pairs, and for each discovered IP tries
-`adb connect <ip>:5555` then installs `voxel_apk` if
-`com.voxel.mediastream` is missing (`pm path`). ADB/install failures are
-logged and do not fail the discovery result. Static DHCP (`dnsmasq.static`)
-is left to site admins — station does not rewrite it.
+screen stream for this command. It reads active DHCP leases and keeps a
+client only when `adb connect <ip>:5555` works and
+`ro.build.characteristics` contains `tv` or `mbx`. A router or any other host on
+the television LAN is left out of `command_results`. For each Android TV
+it installs `voxel_apk` if `com.voxel.mediastream` is missing (`pm path`).
+ADB/install failures are logged and do not fail the discovery result.
+Each Android TV is pinned in `/etc/dnsmasq.static` as `mac,ip`
+when that address is not already reserved. dnsmasq reads the file with
+`dhcp-hostsfile` and reloads it when the file changes.
 
 The process needs read access to `/var/lib/misc/dnsmasq.leases`. Do not run
 the agent as root for this file. Do not make the lease file world-readable

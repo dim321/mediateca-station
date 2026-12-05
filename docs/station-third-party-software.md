@@ -69,11 +69,11 @@ FIFO (этап A): `{fifo_dir}/stream_{port}.ts`; запись из `air.Control
 ### 2.5. Voxel player APK на телевизоре
 
 - **Package / activity:** `com.voxel.mediastream` / `.MainActivity`.
-- **Источник в репо:** `deploy/voxel-debug.apk` (обязателен для `install-stations.sh`).
-- **Путь APK на ПК:** `voxel_apk` (деплой копирует в `/home/voxel/apk/voxel-debug.apk`; `0644`, владелец `voxel`, `/home/voxel` с `o+x` для чтения `mediateca`).
+- **Источник в репо:** `deploy/voxel-debug.apk` (нужен `install-stations.sh`, когда файла ещё нет на мини-ПК или передан `-f`).
+- **Путь APK на ПК:** `voxel_apk` (деплой копирует в `/home/voxel/apk/voxel-debug.apk`, если файла там нет; `-f` перезаписывает; `0644`, владелец `voxel`, `/home/voxel` с `o+x` для чтения `mediateca`).
 - **HTTP API** на `:8989`: status / start_stream / restart_stream / stop (`internal/tv/agent.go`).
 - **Install мини-ПК:** копирует APK на диск; **не** делает `adb install` на ТВ (ТВ могут быть offline).
-- **`fetch_screens`:** после чтения leases — `adb connect` + `pm path`; если пакета нет — `adb install -r` с локального `voxel_apk`. Ошибки ADB не роняют discovery.
+- **`fetch_screens`:** после чтения leases станция оставляет только Android TV (`adb connect` и `ro.build.characteristics` содержит `tv` или `mbx`). Роутер и прочие DHCP-клиенты в список экранов и на хаб не попадают. Найденный ТВ, чей IP ещё не записан в `/etc/dnsmasq.static`, дописывается туда строкой `mac,ip`. На оставшихся ТВ — `pm path`; если пакета нет — `adb install -r` с локального `voxel_apk`. Ошибки ADB не роняют discovery.
 
 ### 2.6. NTP-клиент (chrony или systemd-timesyncd)
 
@@ -81,7 +81,7 @@ FIFO (этап A): `{fifo_dir}/stream_{port}.ts`; запись из `air.Control
 
 ### 2.7. Сетевой стек Linux (ядро / iproute)
 
-- Две плоскости NIC (ТВ `eth0` / admin `eth1`), TCP к Hub, ADB, stream HTTP, агент ТВ.
+- Две плоскости: встроенный RJ45 `eth0` (`192.168.33.1/24`, DHCP Android TV через dnsmasq) и USB-линк к хабу (Ethernet-адаптер или модем, DHCP с любого USB-порта). Поверх USB поднимается WireGuard в `10.20.0.0/22`.
 
 ---
 
@@ -89,7 +89,7 @@ FIFO (этап A): `{fifo_dir}/stream_{port}.ts`; запись из `air.Control
 
 ### 3.1. dnsmasq (DHCP на ТВ-LAN)
 
-- Аренды для `fetch_screens` (`internal/leases`). Install ставит пакет при отсутствии; **не перезаписывает** чужой `dnsmasq.conf`.
+- Аренды для `fetch_screens` (`internal/leases`). Install ставит пакет при отсутствии и пишет `/etc/dnsmasq.d/mediateca-tv.conf`: DHCP только на `eth0`, пул `192.168.33.100–192.168.33.180`. Чужой `/etc/dnsmasq.conf` не переписывает.
 - Группа `dnsmasq-leases`, lease file mode `640`.
 
 ### 3.2. Wake-on-LAN: `wakeonlan` или `etherwake`
