@@ -687,6 +687,8 @@ func (a *Agent) screenTelemetry(ctx context.Context, screen config.Screen) hub.S
 		cancel()
 		if err == nil {
 			out.Wakefulness = w
+		} else {
+			a.log.Debug("wakefulness", "screen_id", screen.ScreenID, "err", err.Error())
 		}
 	}
 	st, err := a.screenStatus(ctx, serial)
