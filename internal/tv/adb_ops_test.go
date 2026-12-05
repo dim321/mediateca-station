@@ -154,6 +154,85 @@ func TestWakeCallsWOLWhenStillAsleep(t *testing.T) {
 	}
 }
 
+func TestParseWakefulness(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"awake", "foo\nmWakefulness=Awake\nbar", "Awake"},
+		{"asleep", "mWakefulness=Asleep", "Asleep"},
+		{"dozing", "mWakefulness=Dozing\n", "Dozing"},
+		{"dreaming", "prefix mWakefulness=Dreaming trailing", "Dreaming"},
+		{"missing", "PowerManagerService:\n  mDirty=0", ""},
+		{"empty", "", ""},
+		{"underscore", "mWakefulness=Some_State\n", "Some_State"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := parseWakefulness([]byte(tc.in)); got != tc.want {
+				t.Fatalf("got %q want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestWakefulnessAwake(t *testing.T) {
+	r := &recRunner{out: []byte("mWakefulness=Awake\n")}
+	d := &Device{Serial: "192.168.33.182:5555", Runner: r}
+	got, err := d.Wakefulness(context.Background())
+	if err != nil || got != "Awake" {
+		t.Fatalf("got %q err=%v", got, err)
+	}
+	if !r.hasSubslice("dumpsys", "power") {
+		t.Fatalf("argv %v", r.calls)
+	}
+}
+
+func TestWakefulnessAsleep(t *testing.T) {
+	r := &recRunner{out: []byte("mWakefulness=Asleep\n")}
+	d := &Device{Serial: "1.2.3.4:5555", Runner: r}
+	got, err := d.Wakefulness(context.Background())
+	if err != nil || got != "Asleep" {
+		t.Fatalf("got %q err=%v", got, err)
+	}
+	asleep, err := d.asleep(context.Background())
+	if err != nil || !asleep {
+		t.Fatalf("asleep=%v err=%v", asleep, err)
+	}
+}
+
+func TestWakefulnessDozingNotAsleep(t *testing.T) {
+	r := &recRunner{out: []byte("mWakefulness=Dozing\n")}
+	d := &Device{Serial: "1.2.3.4:5555", Runner: r}
+	got, err := d.Wakefulness(context.Background())
+	if err != nil || got != "Dozing" {
+		t.Fatalf("got %q err=%v", got, err)
+	}
+	asleep, err := d.asleep(context.Background())
+	if err != nil || asleep {
+		t.Fatalf("asleep=%v err=%v", asleep, err)
+	}
+}
+
+func TestWakefulnessMissingToken(t *testing.T) {
+	r := &recRunner{out: []byte("no wakefulness here\n")}
+	d := &Device{Serial: "1.2.3.4:5555", Runner: r}
+	got, err := d.Wakefulness(context.Background())
+	if err != nil || got != "" {
+		t.Fatalf("got %q err=%v", got, err)
+	}
+}
+
+func TestWakefulnessRunnerError(t *testing.T) {
+	r := &recRunner{outErr: errors.New("adb hung")}
+	d := &Device{Serial: "1.2.3.4:5555", Runner: r}
+	got, err := d.Wakefulness(context.Background())
+	if err == nil || got != "" {
+		t.Fatalf("got %q err=%v", got, err)
+	}
+}
+
 func TestPackageInstalledTrue(t *testing.T) {
 	r := &recRunner{out: []byte("package:/data/app/com.voxel.mediastream-1/base.apk\n")}
 	d := &Device{Serial: "1.2.3.4:5555", Runner: r}
