@@ -92,6 +92,10 @@ type Agent struct {
 	// pinStaticDHCP records an Android TV in the dnsmasq hosts file.
 	// Nil writes /etc/dnsmasq.static. Failures are logged and do not fail discovery.
 	pinStaticDHCP func(mac, ip string) error
+	// Test seams for screenTelemetry (nil = production defaults).
+	wakefulnessFn func(ctx context.Context, serial string) (string, error)
+	reachableFn   func(ctx context.Context, serial string) bool
+	tvStatusFn    func(ctx context.Context, serial string) (tv.Status, error)
 
 	stateMu      sync.RWMutex
 	doneMu       sync.Mutex
@@ -672,13 +676,20 @@ func (a *Agent) screenTelemetry(ctx context.Context, screen config.Screen) hub.S
 		ScreenID:   screen.ScreenID,
 		StreamPort: screen.StreamPort,
 	}
-	out.Reachable = screenReachable(ctx, screen.ADBSerial)
+	out.Reachable = a.screenReachable(ctx, screen.ADBSerial)
 	serial := screen.ADBSerial
 	if serial == "" {
 		return out
 	}
-	agent := tv.NewAgent(serial)
-	st, err := agent.Status(ctx)
+	if out.Reachable {
+		wCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		w, err := a.screenWakefulness(wCtx, serial)
+		cancel()
+		if err == nil {
+			out.Wakefulness = w
+		}
+	}
+	st, err := a.screenStatus(ctx, serial)
 	if err != nil {
 		msg := err.Error()
 		out.LastError = &msg
@@ -688,6 +699,27 @@ func (a *Agent) screenTelemetry(ctx context.Context, screen config.Screen) hub.S
 	out.Playing = st.Playing
 	out.URL = st.URL
 	return out
+}
+
+func (a *Agent) screenReachable(ctx context.Context, adbSerial string) bool {
+	if a.reachableFn != nil {
+		return a.reachableFn(ctx, adbSerial)
+	}
+	return screenReachable(ctx, adbSerial)
+}
+
+func (a *Agent) screenWakefulness(ctx context.Context, serial string) (string, error) {
+	if a.wakefulnessFn != nil {
+		return a.wakefulnessFn(ctx, serial)
+	}
+	return (&tv.Device{Serial: serial}).Wakefulness(ctx)
+}
+
+func (a *Agent) screenStatus(ctx context.Context, serial string) (tv.Status, error) {
+	if a.tvStatusFn != nil {
+		return a.tvStatusFn(ctx, serial)
+	}
+	return tv.NewAgent(serial).Status(ctx)
 }
 
 type commandDevice struct {
