@@ -19,6 +19,7 @@ import (
 	"mediateca-station/internal/hub"
 	"mediateca-station/internal/report"
 	"mediateca-station/internal/schedule"
+	"mediateca-station/internal/tv"
 )
 
 type fakeHub struct {
@@ -823,6 +824,103 @@ func TestBuildTelemetryIncludesScreens(t *testing.T) {
 	}
 	if len(tel.Screens) != 1 || tel.Screens[0].ScreenID != 7 {
 		t.Fatalf("screens %+v", tel.Screens)
+	}
+}
+
+func TestScreenTelemetryWakefulnessWhenReachable(t *testing.T) {
+	dir := t.TempDir()
+	a, _ := newTestAgent(t, testCfg(dir), &fakeHub{}, &fakePlayer{})
+	a.reachableFn = func(context.Context, string) bool { return true }
+	a.wakefulnessFn = func(context.Context, string) (string, error) { return "Awake", nil }
+	a.tvStatusFn = func(context.Context, string) (tv.Status, error) {
+		return tv.Status{Playing: true, URL: "http://stream/"}, nil
+	}
+	tel := a.buildTelemetry(context.Background())
+	if len(tel.Screens) != 1 {
+		t.Fatalf("screens %+v", tel.Screens)
+	}
+	s := tel.Screens[0]
+	if !s.Reachable || s.Wakefulness != "Awake" || !s.AgentOK || !s.Playing || s.URL != "http://stream/" {
+		t.Fatalf("screen %+v", s)
+	}
+}
+
+func TestScreenTelemetrySkipsWakefulnessWhenUnreachable(t *testing.T) {
+	dir := t.TempDir()
+	a, _ := newTestAgent(t, testCfg(dir), &fakeHub{}, &fakePlayer{})
+	calls := 0
+	a.reachableFn = func(context.Context, string) bool { return false }
+	a.wakefulnessFn = func(context.Context, string) (string, error) {
+		calls++
+		return "Awake", nil
+	}
+	a.tvStatusFn = func(context.Context, string) (tv.Status, error) {
+		return tv.Status{}, errors.New("dial timeout")
+	}
+	tel := a.buildTelemetry(context.Background())
+	if calls != 0 {
+		t.Fatalf("wakefulness calls=%d want 0", calls)
+	}
+	s := tel.Screens[0]
+	if s.Reachable || s.Wakefulness != "" {
+		t.Fatalf("screen %+v", s)
+	}
+}
+
+func TestScreenTelemetryWakefulnessSoftFailKeepsStatus(t *testing.T) {
+	dir := t.TempDir()
+	a, _ := newTestAgent(t, testCfg(dir), &fakeHub{}, &fakePlayer{})
+	a.reachableFn = func(context.Context, string) bool { return true }
+	a.wakefulnessFn = func(context.Context, string) (string, error) {
+		return "", errors.New("dumpsys hung")
+	}
+	a.tvStatusFn = func(context.Context, string) (tv.Status, error) {
+		return tv.Status{Playing: true, URL: "http://ok/"}, nil
+	}
+	tel := a.buildTelemetry(context.Background())
+	s := tel.Screens[0]
+	if s.Wakefulness != "" || !s.AgentOK || !s.Playing || s.LastError != nil {
+		t.Fatalf("screen %+v", s)
+	}
+}
+
+func TestScreenTelemetryWakefulnessWithStatusError(t *testing.T) {
+	dir := t.TempDir()
+	a, _ := newTestAgent(t, testCfg(dir), &fakeHub{}, &fakePlayer{})
+	a.reachableFn = func(context.Context, string) bool { return true }
+	a.wakefulnessFn = func(context.Context, string) (string, error) { return "Asleep", nil }
+	a.tvStatusFn = func(context.Context, string) (tv.Status, error) {
+		return tv.Status{}, errors.New("agent down")
+	}
+	tel := a.buildTelemetry(context.Background())
+	s := tel.Screens[0]
+	if s.Wakefulness != "Asleep" || s.AgentOK || s.LastError == nil || *s.LastError != "agent down" {
+		t.Fatalf("screen %+v", s)
+	}
+}
+
+func TestScreenTelemetryEmptySerialSkipsProbes(t *testing.T) {
+	dir := t.TempDir()
+	cfg := testCfg(dir)
+	cfg.Screens = []config.Screen{{ScreenID: 7}}
+	a, _ := newTestAgent(t, cfg, &fakeHub{}, &fakePlayer{})
+	wakeCalls, statusCalls := 0, 0
+	a.reachableFn = func(context.Context, string) bool { return true }
+	a.wakefulnessFn = func(context.Context, string) (string, error) {
+		wakeCalls++
+		return "Awake", nil
+	}
+	a.tvStatusFn = func(context.Context, string) (tv.Status, error) {
+		statusCalls++
+		return tv.Status{}, nil
+	}
+	tel := a.buildTelemetry(context.Background())
+	if wakeCalls != 0 || statusCalls != 0 {
+		t.Fatalf("wake=%d status=%d", wakeCalls, statusCalls)
+	}
+	s := tel.Screens[0]
+	if s.ScreenID != 7 || s.Wakefulness != "" || s.AgentOK {
+		t.Fatalf("screen %+v", s)
 	}
 }
 

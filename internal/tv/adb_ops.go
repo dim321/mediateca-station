@@ -100,12 +100,43 @@ func (d *Device) Wake(ctx context.Context) error {
 	return d.wolFn()(d.MAC)
 }
 
-func (d *Device) asleep(ctx context.Context) (bool, error) {
+// Wakefulness returns the Android mWakefulness token (e.g. "Awake", "Asleep").
+// Empty string and nil error if the token is absent from dumpsys output.
+// ADB/runner failures return ("", err).
+func (d *Device) Wakefulness(ctx context.Context) (string, error) {
 	out, err := d.runner().RunOut(ctx, "adb", "-s", d.Serial, "shell", "dumpsys", "power")
+	if err != nil {
+		return "", err
+	}
+	return parseWakefulness(out), nil
+}
+
+func parseWakefulness(dumpsys []byte) string {
+	const key = "mWakefulness="
+	s := string(dumpsys)
+	i := strings.Index(s, key)
+	if i < 0 {
+		return ""
+	}
+	token := s[i+len(key):]
+	end := 0
+	for end < len(token) {
+		c := token[end]
+		if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' {
+			end++
+			continue
+		}
+		break
+	}
+	return token[:end]
+}
+
+func (d *Device) asleep(ctx context.Context) (bool, error) {
+	w, err := d.Wakefulness(ctx)
 	if err != nil {
 		return false, err
 	}
-	return strings.Contains(string(out), "mWakefulness=Asleep"), nil
+	return w == "Asleep", nil
 }
 
 func (d *Device) Sleep(ctx context.Context) error {

@@ -138,7 +138,7 @@ Headers: `Authorization`, `Content-Type: application/json`, `Accept: application
 | `screens[].agent_ok` | bool | HTTP agent ответил |
 | `screens[].playing` | bool | из `/api/status` плеера |
 | `screens[].url` | string | текущий URL стрима |
-| `screens[].wakefulness` | string | **сейчас часто пустая строка** (не заполняется) |
+| `screens[].wakefulness` | string | токен `mWakefulness` из `dumpsys power` (`Awake`/`Asleep`/…); пусто если unreachable / нет serial / ошибка ADB |
 | `screens[].stream_port` | int | порт Voxel broadcast |
 | `screens[].broadcast_clients` | int | **сейчас обычно 0** (не заполняется) |
 | `screens[].last_error` | string\|null | опционально |
@@ -315,7 +315,7 @@ multipart в `command_results`. Multipart-fallback из раннего design-sp
 
 - Multipart file в `command_results`.
 - Station-wide команды без `screen_id`.
-- Заполненные `wakefulness` / `broadcast_clients` в telemetry (поля есть, значения могут быть пустыми — Hub не должен падать).
+- Заполненный `broadcast_clients` в telemetry (поле есть, значение обычно 0 — Hub не должен падать). `wakefulness` заполняется токеном `mWakefulness` с dumpsys; пусто при unreachable/ошибке ADB.
 - Входящий push Hub → station.
 
 ---
@@ -396,7 +396,7 @@ Hub считается совместимым со station M2, когда:
 | Хранить историю telemetry | да, с TTL (например 7–14 дней) |
 | UI конфликтов: Hub `stop` vs auto-restart | документировать: при `auto_restart_when_not_playing` stop может быть «отменён» health |
 | `*bool` для auto_restart | опциональный follow-up на station; пока Hub шлёт явное true/false |
-| Заполнение wakefulness | follow-up на station; Hub уже принимает string |
+| Заполнение wakefulness | station заполняет токен `mWakefulness`; Hub уже принимает string |
 
 ---
 
