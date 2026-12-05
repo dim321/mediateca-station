@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"mediateca-station/internal/air"
+	"mediateca-station/internal/buildinfo"
 	"mediateca-station/internal/cache"
 	"mediateca-station/internal/commands"
 	"mediateca-station/internal/config"
@@ -234,6 +235,7 @@ func (a *Agent) screens() []config.Screen {
 			ADBSerial:  hs.ADBSerial,
 			MAC:        hs.MAC,
 			StreamPort: hs.StreamPort,
+			DeviceKind: hs.DeviceKind,
 		})
 	}
 	return out
@@ -634,11 +636,17 @@ func (a *Agent) buildTelemetry(ctx context.Context) hub.Telemetry {
 	if uptime < 0 {
 		uptime = 0
 	}
+	ok, ensureErr := a.broadcastStatus(ctx)
 	station := hub.StationTelemetry{
 		UptimeSeconds: uptime,
 		PackageETag:   a.etag,
-		BroadcastOK:   a.broadcastOK(ctx),
+		BroadcastOK:   ok,
+		AgentVersion:  buildinfo.AgentVersion(),
 	}
+	if ensureErr != "" {
+		station.BroadcastError = &ensureErr
+	}
+	a.fillCacheDiskStats(&station)
 	cfgScreens := a.screens()
 	screens := make([]hub.ScreenTelemetry, 0, len(cfgScreens))
 	for _, screen := range cfgScreens {
@@ -651,9 +659,36 @@ func (a *Agent) buildTelemetry(ctx context.Context) hub.Telemetry {
 	}
 }
 
-func (a *Agent) broadcastOK(ctx context.Context) bool {
+func (a *Agent) fillCacheDiskStats(station *hub.StationTelemetry) {
+	if a.cache != nil {
+		items := a.mediaItems()
+		wanted := len(items)
+		ready := 0
+		for _, item := range items {
+			if a.cache.Ready(item.ID, item.URL) {
+				ready++
+			}
+		}
+		station.CacheWantedCount = &wanted
+		station.CacheReadyCount = &ready
+		if free, err := fsutil.DiskFreeBytes(a.cache.Dir); err == nil {
+			station.DiskFreeBytes = &free
+		} else if a.log != nil {
+			a.log.Debug("disk_free", "err", err.Error())
+		}
+		return
+	}
+	if free, err := fsutil.DiskFreeBytes(a.cfg.DataDir); err == nil {
+		station.DiskFreeBytes = &free
+	} else if a.log != nil {
+		a.log.Debug("disk_free", "err", err.Error())
+	}
+}
+
+// broadcastStatus runs Voxel Ensure per stream port. Lab path (voxel nil) is ok with no error.
+func (a *Agent) broadcastStatus(ctx context.Context) (bool, string) {
 	if a.voxel == nil {
-		return true
+		return true, ""
 	}
 	seen := map[int]struct{}{}
 	for _, screen := range a.screens() {
@@ -665,16 +700,19 @@ func (a *Agent) broadcastOK(ctx context.Context) bool {
 		}
 		seen[screen.StreamPort] = struct{}{}
 		if err := a.voxel.Ensure(ctx, screen.StreamPort); err != nil {
-			return false
+			return false, err.Error()
 		}
 	}
-	return true
+	return true, ""
 }
 
 func (a *Agent) screenTelemetry(ctx context.Context, screen config.Screen) hub.ScreenTelemetry {
 	out := hub.ScreenTelemetry{
 		ScreenID:   screen.ScreenID,
 		StreamPort: screen.StreamPort,
+	}
+	if kind := a.resolveDeviceKind(screen); kind != "" {
+		out.DeviceKind = kind
 	}
 	out.Reachable = a.screenReachable(ctx, screen.ADBSerial)
 	serial := screen.ADBSerial
@@ -700,7 +738,28 @@ func (a *Agent) screenTelemetry(ctx context.Context, screen config.Screen) hub.S
 	out.AgentOK = true
 	out.Playing = st.Playing
 	out.URL = st.URL
+	buf := st.BufferMs
+	out.BufferMs = &buf
 	return out
+}
+
+// resolveDeviceKind: Hub config > YAML/local screen > omit.
+func (a *Agent) resolveDeviceKind(screen config.Screen) string {
+	if a.hubCfg != nil {
+		for _, hs := range a.hubCfg.Screens {
+			if hs.ID == screen.ScreenID && validDeviceKind(hs.DeviceKind) {
+				return hs.DeviceKind
+			}
+		}
+	}
+	if validDeviceKind(screen.DeviceKind) {
+		return screen.DeviceKind
+	}
+	return ""
+}
+
+func validDeviceKind(kind string) bool {
+	return kind == config.DeviceKindTV || kind == config.DeviceKindMediabox
 }
 
 func (a *Agent) screenReachable(ctx context.Context, adbSerial string) bool {

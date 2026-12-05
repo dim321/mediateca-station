@@ -69,7 +69,7 @@ telemetry_interval (из tv_monitor или default 60s):
   "station_id": 3,
   "offline_cache_hours": 24,
   "screens": [
-    { "id": 7, "name": "Entrance", "orientation": "landscape" }
+    { "id": 7, "name": "Entrance", "orientation": "landscape", "device_kind": "tv" }
   ],
   "tv_monitor": {
     "health_interval_seconds": 30,
@@ -81,6 +81,7 @@ telemetry_interval (из tv_monitor или default 60s):
 
 | Поле | Тип | Смысл |
 | --- | --- | --- |
+| `screens[].device_kind` | `"tv"` \| `"mediabox"` | **optional** inventory; station предпочитает это значение над YAML при telemetry |
 | `health_interval_seconds` | int | Интервал локального watchdog на station (station clamp ≥ 5) |
 | `auto_restart_when_not_playing` | bool | Авто `restart_stream` при эфире и `playing=false` |
 | `telemetry_interval_seconds` | int | Как часто station шлёт telemetry |
@@ -109,7 +110,12 @@ Headers: `Authorization`, `Content-Type: application/json`, `Accept: application
   "station": {
     "uptime_seconds": 3600,
     "package_etag": "W/\"…\"",
-    "broadcast_ok": true
+    "broadcast_ok": true,
+    "agent_version": "v1.2.3+abc1234",
+    "broadcast_error": null,
+    "disk_free_bytes": 5368709120,
+    "cache_ready_count": 3,
+    "cache_wanted_count": 4
   },
   "screens": [
     {
@@ -121,7 +127,9 @@ Headers: `Authorization`, `Content-Type: application/json`, `Accept: application
       "wakefulness": "",
       "stream_port": 8091,
       "broadcast_clients": 0,
-      "last_error": null
+      "last_error": null,
+      "buffer_ms": 1200,
+      "device_kind": "tv"
     }
   ]
 }
@@ -133,6 +141,11 @@ Headers: `Authorization`, `Content-Type: application/json`, `Accept: application
 | `station.uptime_seconds` | int | uptime процесса station |
 | `station.package_etag` | string | сырой ETag последнего package (может быть пустым) |
 | `station.broadcast_ok` | bool | удалось ли Ensure broadcast по портам |
+| `station.agent_version` | string | **optional**; версия бинарника (ldflags / build info); older agents omit |
+| `station.broadcast_error` | string\|null | **optional**; первая ошибка Voxel Ensure; omit/null если ok / lab path |
+| `station.disk_free_bytes` | int | **optional**; свободные байты на data/media; omit при ошибке Statfs |
+| `station.cache_ready_count` | int | **optional**; сколько media из пакета Ready в кэше |
+| `station.cache_wanted_count` | int | **optional**; сколько media в текущем пакете |
 | `screens[].screen_id` | int | id экрана Hub |
 | `screens[].reachable` | bool | агент `:8989` или сеть достижима |
 | `screens[].agent_ok` | bool | HTTP agent ответил |
@@ -142,9 +155,13 @@ Headers: `Authorization`, `Content-Type: application/json`, `Accept: application
 | `screens[].stream_port` | int | порт Voxel broadcast |
 | `screens[].broadcast_clients` | int | **сейчас обычно 0** (не заполняется) |
 | `screens[].last_error` | string\|null | опционально |
+| `screens[].buffer_ms` | int ≥ 0 | **optional**; из `/api/status`; только при успешном Status; older agents omit |
+| `screens[].device_kind` | `"tv"` \| `"mediabox"` | **optional**; precedence: Hub config `device_kind` > station YAML > omit |
 
 Hub должен **принимать** поля даже если они пустые/нулевые; не 422 из‑за
-пустого `wakefulness`.
+пустого `wakefulness`. Все ключи, помеченные **optional**, могут отсутствовать у
+старых агентов — Hub **не** отвечает 422 из‑за их отсутствия. Невалидный
+`device_kind` (не `tv`/`mediabox`) → 422.
 
 ### Response
 
@@ -316,6 +333,7 @@ multipart в `command_results`. Multipart-fallback из раннего design-sp
 - Multipart file в `command_results`.
 - Station-wide команды без `screen_id`.
 - Заполненный `broadcast_clients` в telemetry (поле есть, значение обычно 0 — Hub не должен падать). `wakefulness` заполняется токеном `mWakefulness` с dumpsys; пусто при unreachable/ошибке ADB.
+- P2 MVP additive optional: `agent_version`, `broadcast_error`, `disk_free_bytes`, `cache_*`, `buffer_ms`, `device_kind` — Hub принимает payloads без них.
 - Входящий push Hub → station.
 
 ---

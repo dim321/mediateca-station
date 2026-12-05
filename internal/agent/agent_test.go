@@ -874,8 +874,83 @@ func TestBuildTelemetryIncludesScreens(t *testing.T) {
 	if tel.Station.PackageETag != `"v1"` || tel.Station.UptimeSeconds != 10 {
 		t.Fatalf("station %+v", tel.Station)
 	}
+	if tel.Station.AgentVersion == "" {
+		t.Fatal("expected agent_version")
+	}
+	if tel.Station.BroadcastError != nil {
+		t.Fatalf("lab path broadcast_error=%v", tel.Station.BroadcastError)
+	}
+	if tel.Station.DiskFreeBytes == nil || *tel.Station.DiskFreeBytes <= 0 {
+		t.Fatalf("disk_free_bytes %+v", tel.Station.DiskFreeBytes)
+	}
+	if tel.Station.CacheReadyCount == nil || tel.Station.CacheWantedCount == nil {
+		t.Fatalf("cache counts ready=%v wanted=%v", tel.Station.CacheReadyCount, tel.Station.CacheWantedCount)
+	}
 	if len(tel.Screens) != 1 || tel.Screens[0].ScreenID != 7 {
 		t.Fatalf("screens %+v", tel.Screens)
+	}
+}
+
+func TestScreenTelemetryBufferMsOnStatusOK(t *testing.T) {
+	dir := t.TempDir()
+	a, _ := newTestAgent(t, testCfg(dir), &fakeHub{}, &fakePlayer{})
+	a.reachableFn = func(context.Context, string) bool { return true }
+	a.wakefulnessFn = func(context.Context, string) (string, error) { return "Awake", nil }
+	a.tvStatusFn = func(context.Context, string) (tv.Status, error) {
+		return tv.Status{Playing: true, URL: "http://stream/", BufferMs: 1500}, nil
+	}
+	tel := a.buildTelemetry(context.Background())
+	s := tel.Screens[0]
+	if s.BufferMs == nil || *s.BufferMs != 1500 {
+		t.Fatalf("buffer_ms %+v", s.BufferMs)
+	}
+}
+
+func TestScreenTelemetryOmitsBufferMsOnStatusError(t *testing.T) {
+	dir := t.TempDir()
+	a, _ := newTestAgent(t, testCfg(dir), &fakeHub{}, &fakePlayer{})
+	a.reachableFn = func(context.Context, string) bool { return true }
+	a.wakefulnessFn = func(context.Context, string) (string, error) { return "", nil }
+	a.tvStatusFn = func(context.Context, string) (tv.Status, error) {
+		return tv.Status{}, errors.New("down")
+	}
+	tel := a.buildTelemetry(context.Background())
+	if tel.Screens[0].BufferMs != nil {
+		t.Fatalf("buffer_ms should be omit on status fail: %+v", tel.Screens[0].BufferMs)
+	}
+}
+
+func TestDeviceKindHubOverridesYAML(t *testing.T) {
+	dir := t.TempDir()
+	cfg := testCfg(dir)
+	cfg.Screens[0].DeviceKind = config.DeviceKindMediabox
+	a, _ := newTestAgent(t, cfg, &fakeHub{}, &fakePlayer{})
+	a.hubCfg = &hub.Config{Screens: []hub.Screen{
+		{ID: 7, DeviceKind: config.DeviceKindTV},
+	}}
+	tel := a.buildTelemetry(context.Background())
+	if tel.Screens[0].DeviceKind != config.DeviceKindTV {
+		t.Fatalf("device_kind=%q want tv", tel.Screens[0].DeviceKind)
+	}
+}
+
+func TestDeviceKindYAMLWhenHubAbsent(t *testing.T) {
+	dir := t.TempDir()
+	cfg := testCfg(dir)
+	cfg.Screens[0].DeviceKind = config.DeviceKindMediabox
+	a, _ := newTestAgent(t, cfg, &fakeHub{}, &fakePlayer{})
+	tel := a.buildTelemetry(context.Background())
+	if tel.Screens[0].DeviceKind != config.DeviceKindMediabox {
+		t.Fatalf("device_kind=%q", tel.Screens[0].DeviceKind)
+	}
+}
+
+func TestDeviceKindOmittedWhenUnset(t *testing.T) {
+	dir := t.TempDir()
+	a, _ := newTestAgent(t, testCfg(dir), &fakeHub{}, &fakePlayer{})
+	tel := a.buildTelemetry(context.Background())
+	if tel.Screens[0].DeviceKind != "" {
+		t.Fatalf("device_kind=%q want omit", tel.Screens[0].DeviceKind)
 	}
 }
 
