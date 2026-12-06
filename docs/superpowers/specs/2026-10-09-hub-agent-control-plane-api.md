@@ -156,7 +156,7 @@ Headers: `Authorization`, `Content-Type: application/json`, `Accept: application
 | `screens[].broadcast_clients` | int | **сейчас обычно 0** (не заполняется) |
 | `screens[].last_error` | string\|null | опционально |
 | `screens[].buffer_ms` | int ≥ 0 | **optional**; из `/api/status`; только при успешном Status; older agents omit |
-| `screens[].device_kind` | `"tv"` \| `"mediabox"` | **optional**; precedence: Hub config `device_kind` > station YAML > omit |
+| `screens[].device_kind` | `"tv"` \| `"mediabox"` | **optional**; precedence: Hub config `device_kind` > station YAML > last `fetch_screens` ADB detect > omit |
 
 Hub должен **принимать** поля даже если они пустые/нулевые; не 422 из‑за
 пустого `wakefulness`. Все ключи, помеченные **optional**, могут отсутствовать у

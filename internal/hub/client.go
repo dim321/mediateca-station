@@ -111,6 +111,7 @@ type CommandsResponse struct {
 type ScreenEndpoint struct {
 	MACAddress string `json:"mac_address"`
 	IPAddress  string `json:"ip_address"`
+	DeviceKind string `json:"device_kind,omitempty"`
 }
 
 type ScreensResult struct {

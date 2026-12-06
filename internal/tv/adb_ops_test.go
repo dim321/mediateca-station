@@ -82,6 +82,38 @@ func TestAndroidTVAcceptsMediaBox(t *testing.T) {
 	}
 }
 
+func TestDeviceKindFromCharacteristics(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want string
+	}{
+		{"nosdcard,tv\n", "tv"},
+		{"TV,nosdcard", "tv"},
+		{"mbx,nosdcard\n", "mediabox"},
+		{"MBX", "mediabox"},
+		{"tv,mbx", "tv"},
+		{"tablet", ""},
+		{"", ""},
+	}
+	for _, tc := range cases {
+		if got := DeviceKindFromCharacteristics(tc.raw); got != tc.want {
+			t.Fatalf("raw=%q got=%q want=%q", tc.raw, got, tc.want)
+		}
+	}
+}
+
+func TestDeviceKindProbesADB(t *testing.T) {
+	r := &recRunner{out: []byte("mbx,nosdcard\n")}
+	d := &Device{Serial: "192.168.33.114:5555", Runner: r}
+	kind, err := d.DeviceKind(context.Background())
+	if err != nil || kind != "mediabox" {
+		t.Fatalf("kind=%q err=%v", kind, err)
+	}
+	if !r.hasSubslice("connect", "192.168.33.114:5555") || !r.hasSubslice("getprop", "ro.build.characteristics") {
+		t.Fatalf("%v", r.calls)
+	}
+}
+
 func TestAndroidTVRejectsClosedPort(t *testing.T) {
 	r := &recRunner{err: errors.New("connection refused")}
 	d := &Device{Serial: "192.168.33.168:5555", Runner: r}
