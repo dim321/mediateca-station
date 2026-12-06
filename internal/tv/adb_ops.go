@@ -68,29 +68,50 @@ func (d *Device) Connect(ctx context.Context) error {
 	return d.runner().Run(ctx, "adb", "connect", d.Serial)
 }
 
-// AndroidTV reports whether the device is an Android TV.
+// AndroidTV reports whether the device is an Android TV / media box.
 // A host that refuses adb, or whose ro.build.characteristics does not
 // include the tv or mbx token, is not one. That result is (false, nil).
 func (d *Device) AndroidTV(ctx context.Context) (bool, error) {
+	kind, err := d.DeviceKind(ctx)
+	return kind != "", err
+}
+
+// DeviceKind returns "tv" or "mediabox" from ro.build.characteristics.
+// Empty string means the host is not an Android TV / media box (or adb failed).
+// Connect / getprop failures are ( "", nil ) so discovery can skip quietly.
+func (d *Device) DeviceKind(ctx context.Context) (string, error) {
 	if err := d.Connect(ctx); err != nil {
-		return false, nil
+		return "", nil
 	}
 	out, err := d.runner().RunOut(ctx, "adb", "-s", d.Serial, "shell", "getprop", "ro.build.characteristics")
 	if err != nil {
-		return false, nil
+		return "", nil
 	}
-	return androidTVCharacteristics(string(out)), nil
+	return DeviceKindFromCharacteristics(string(out)), nil
 }
 
-func androidTVCharacteristics(raw string) bool {
+// DeviceKindFromCharacteristics maps getprop ro.build.characteristics to inventory kind.
+// Token "tv" (any case) → "tv"; "mbx" → "mediabox". "tv" wins when both appear.
+func DeviceKindFromCharacteristics(raw string) string {
 	raw = strings.TrimSpace(raw)
+	hasTV, hasMBX := false, false
 	for _, part := range strings.Split(raw, ",") {
 		token := strings.TrimSpace(part)
-		if strings.EqualFold(token, "tv") || strings.EqualFold(token, "mbx") {
-			return true
+		switch {
+		case strings.EqualFold(token, "tv"):
+			hasTV = true
+		case strings.EqualFold(token, "mbx"):
+			hasMBX = true
 		}
 	}
-	return false
+	switch {
+	case hasTV:
+		return "tv"
+	case hasMBX:
+		return "mediabox"
+	default:
+		return ""
+	}
 }
 
 func (d *Device) wolFn() func(string) error {

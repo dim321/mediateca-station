@@ -192,7 +192,7 @@ func newTestAgent(t *testing.T, cfg config.File, h *fakeHub, p *fakePlayer) (*Ag
 	if err != nil {
 		t.Fatal(err)
 	}
-	a.isAndroidTV = func(context.Context, string) (bool, error) { return true, nil }
+	a.probeDeviceKind = func(context.Context, string) (string, error) { return config.DeviceKindTV, nil }
 	a.pinStaticDHCP = func(string, string) error { return nil }
 	return a, &buf
 }
@@ -634,8 +634,11 @@ func TestFetchScreensSkipsNonAndroidTV(t *testing.T) {
 	}
 	var ensured []string
 	var pinned []string
-	a.isAndroidTV = func(ctx context.Context, ip string) (bool, error) {
-		return ip == "192.168.33.182", nil
+	a.probeDeviceKind = func(ctx context.Context, ip string) (string, error) {
+		if ip == "192.168.33.182" {
+			return config.DeviceKindTV, nil
+		}
+		return "", nil
 	}
 	a.pinStaticDHCP = func(mac, ip string) error {
 		pinned = append(pinned, mac+" "+ip)
@@ -655,6 +658,9 @@ func TestFetchScreensSkipsNonAndroidTV(t *testing.T) {
 	got := posted[0].Result.Screens[0]
 	if got.IPAddress != "192.168.33.182" || got.MACAddress != "aa:bb:cc:dd:ee:01" {
 		t.Fatalf("%+v", got)
+	}
+	if got.DeviceKind != config.DeviceKindTV {
+		t.Fatalf("device_kind=%q", got.DeviceKind)
 	}
 	if len(ensured) != 1 || ensured[0] != "192.168.33.182" {
 		t.Fatalf("ensured %v", ensured)
@@ -951,6 +957,79 @@ func TestDeviceKindOmittedWhenUnset(t *testing.T) {
 	tel := a.buildTelemetry(context.Background())
 	if tel.Screens[0].DeviceKind != "" {
 		t.Fatalf("device_kind=%q want omit", tel.Screens[0].DeviceKind)
+	}
+}
+
+func TestFetchScreensDetectsDeviceKind(t *testing.T) {
+	dir := t.TempDir()
+	h := &fakeHub{}
+	cfg := voxelTestCfg(dir)
+	a, _ := newTestAgent(t, cfg, h, &fakePlayer{})
+	a.cmdExec = &fakeCmdExec{}
+	a.leaseFile.Read = func(string) ([]byte, error) {
+		return []byte("0 aa:bb:cc:dd:ee:01 192.168.33.182 living *\n0 11:22:33:44:55:66 192.168.33.114 box *\n"), nil
+	}
+	a.probeDeviceKind = func(ctx context.Context, ip string) (string, error) {
+		switch ip {
+		case "192.168.33.182":
+			return config.DeviceKindTV, nil
+		case "192.168.33.114":
+			return config.DeviceKindMediabox, nil
+		default:
+			return "", nil
+		}
+	}
+	a.pinStaticDHCP = func(mac, ip string) error { return nil }
+	a.ensureDiscoveredTV = func(ctx context.Context, ip, apk string) error { return nil }
+	a.runCommands(context.Background(), []hub.Command{stationFetch("cmd_kind")})
+	h.mu.Lock()
+	posted := append([]hub.CommandResult(nil), h.commandResults...)
+	h.mu.Unlock()
+	if len(posted) != 1 || !posted[0].OK || posted[0].Result == nil || len(posted[0].Result.Screens) != 2 {
+		t.Fatalf("%+v", posted)
+	}
+	byIP := map[string]hub.ScreenEndpoint{}
+	for _, s := range posted[0].Result.Screens {
+		byIP[s.IPAddress] = s
+	}
+	if byIP["192.168.33.182"].DeviceKind != config.DeviceKindTV {
+		t.Fatalf("tv kind %+v", byIP["192.168.33.182"])
+	}
+	if byIP["192.168.33.114"].DeviceKind != config.DeviceKindMediabox {
+		t.Fatalf("mbx kind %+v", byIP["192.168.33.114"])
+	}
+}
+
+func TestDeviceKindDetectedFallbackWhenHubAndYAMLAbsent(t *testing.T) {
+	dir := t.TempDir()
+	cfg := testCfg(dir)
+	cfg.Screens[0].MAC = "aa:bb:cc:dd:ee:ff"
+	cfg.Screens[0].DeviceKind = ""
+	a, _ := newTestAgent(t, cfg, &fakeHub{}, &fakePlayer{})
+	a.storeDetectedDeviceKinds(map[string]string{
+		"aa:bb:cc:dd:ee:ff": config.DeviceKindMediabox,
+	})
+	tel := a.buildTelemetry(context.Background())
+	if tel.Screens[0].DeviceKind != config.DeviceKindMediabox {
+		t.Fatalf("device_kind=%q want mediabox from detect cache", tel.Screens[0].DeviceKind)
+	}
+}
+
+func TestDeviceKindHubOverridesDetected(t *testing.T) {
+	dir := t.TempDir()
+	cfg := testCfg(dir)
+	cfg.Screens[0].MAC = "aa:bb:cc:dd:ee:ff"
+	cfg.Screens[0].DeviceKind = ""
+	a, _ := newTestAgent(t, cfg, &fakeHub{}, &fakePlayer{})
+	a.hubCfg = &hub.Config{Screens: []hub.Screen{
+		{ID: 7, DeviceKind: config.DeviceKindTV},
+	}}
+	a.storeDetectedDeviceKinds(map[string]string{
+		"aa:bb:cc:dd:ee:ff": config.DeviceKindMediabox,
+	})
+	tel := a.buildTelemetry(context.Background())
+	if tel.Screens[0].DeviceKind != config.DeviceKindTV {
+		t.Fatalf("device_kind=%q want hub tv", tel.Screens[0].DeviceKind)
 	}
 }
 

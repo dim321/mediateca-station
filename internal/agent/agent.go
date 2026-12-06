@@ -87,12 +87,15 @@ type Agent struct {
 	// ensureDiscoveredTV installs Voxel APK on a TV found by fetch_screens (ip without :port).
 	// Nil uses adb against ip:5555. Failures are logged; they do not fail discovery.
 	ensureDiscoveredTV func(ctx context.Context, ip, apk string) error
-	// isAndroidTV reports whether a DHCP client is an Android TV.
-	// Nil probes adb at ip:5555. A negative result drops the lease from fetch_screens.
-	isAndroidTV func(ctx context.Context, ip string) (bool, error)
+	// probeDeviceKind returns "tv" / "mediabox" for a DHCP client, or "" to drop it.
+	// Nil probes adb at ip:5555 once during fetch_screens (not on telemetry ticks).
+	probeDeviceKind func(ctx context.Context, ip string) (string, error)
 	// pinStaticDHCP records an Android TV in the dnsmasq hosts file.
 	// Nil writes /etc/dnsmasq.static. Failures are logged and do not fail discovery.
 	pinStaticDHCP func(mac, ip string) error
+	// detectedDeviceKind caches MAC → kind from the last successful fetch_screens probe.
+	detectedDeviceKind map[string]string
+	detectedKindMu     sync.RWMutex
 	// Test seams for screenTelemetry (nil = production defaults).
 	wakefulnessFn func(ctx context.Context, serial string) (string, error)
 	reachableFn   func(ctx context.Context, serial string) bool
@@ -470,17 +473,18 @@ func commandIDs(results []hub.CommandResult) []string {
 }
 
 func (a *Agent) keepAndroidTVs(ctx context.Context, screens []hub.ScreenEndpoint) []hub.ScreenEndpoint {
-	probe := a.isAndroidTV
+	probe := a.probeDeviceKind
 	if probe == nil {
-		probe = defaultIsAndroidTV
+		probe = defaultProbeDeviceKind
 	}
 	kept := make([]hub.ScreenEndpoint, 0, len(screens))
+	detected := map[string]string{}
 	for _, screen := range screens {
 		if screen.IPAddress == "" {
 			continue
 		}
-		ok, err := probe(ctx, screen.IPAddress)
-		if err != nil || !ok {
+		kind, err := probe(ctx, screen.IPAddress)
+		if err != nil || kind == "" {
 			if err != nil {
 				a.log.Info("fetch_screens skip non-android-tv", "ip", screen.IPAddress, "mac", screen.MACAddress, "err", err.Error())
 			} else {
@@ -488,12 +492,21 @@ func (a *Agent) keepAndroidTVs(ctx context.Context, screens []hub.ScreenEndpoint
 			}
 			continue
 		}
+		if !validDeviceKind(kind) {
+			a.log.Info("fetch_screens skip non-android-tv", "ip", screen.IPAddress, "mac", screen.MACAddress, "kind", kind)
+			continue
+		}
+		screen.DeviceKind = kind
+		if screen.MACAddress != "" {
+			detected[strings.ToLower(screen.MACAddress)] = kind
+		}
 		kept = append(kept, screen)
 	}
+	a.storeDetectedDeviceKinds(detected)
 	return kept
 }
 
-func defaultIsAndroidTV(ctx context.Context, ip string) (bool, error) {
+func defaultProbeDeviceKind(ctx context.Context, ip string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
 	serial := ip
@@ -501,7 +514,25 @@ func defaultIsAndroidTV(ctx context.Context, ip string) (bool, error) {
 		serial = net.JoinHostPort(ip, "5555")
 	}
 	d := &tv.Device{Serial: serial, Runner: tv.ExecRunner{}}
-	return d.AndroidTV(ctx)
+	return d.DeviceKind(ctx)
+}
+
+func (a *Agent) storeDetectedDeviceKinds(kinds map[string]string) {
+	a.detectedKindMu.Lock()
+	defer a.detectedKindMu.Unlock()
+	a.detectedDeviceKind = kinds
+}
+
+func (a *Agent) detectedKindForMAC(mac string) string {
+	if mac == "" {
+		return ""
+	}
+	a.detectedKindMu.RLock()
+	defer a.detectedKindMu.RUnlock()
+	if a.detectedDeviceKind == nil {
+		return ""
+	}
+	return a.detectedDeviceKind[strings.ToLower(mac)]
 }
 
 func (a *Agent) pinAndroidTVStatic(screens []hub.ScreenEndpoint) {
@@ -743,7 +774,8 @@ func (a *Agent) screenTelemetry(ctx context.Context, screen config.Screen) hub.S
 	return out
 }
 
-// resolveDeviceKind: Hub config > YAML/local screen > omit.
+// resolveDeviceKind: Hub config > YAML/local screen > last fetch_screens detect > omit.
+// Detection runs only on screen refresh, never on telemetry ticks.
 func (a *Agent) resolveDeviceKind(screen config.Screen) string {
 	if a.hubCfg != nil {
 		for _, hs := range a.hubCfg.Screens {
@@ -754,6 +786,9 @@ func (a *Agent) resolveDeviceKind(screen config.Screen) string {
 	}
 	if validDeviceKind(screen.DeviceKind) {
 		return screen.DeviceKind
+	}
+	if kind := a.detectedKindForMAC(screen.MAC); validDeviceKind(kind) {
+		return kind
 	}
 	return ""
 }
