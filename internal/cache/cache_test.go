@@ -2,10 +2,12 @@ package cache
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -17,6 +19,54 @@ func TestResolveJoinsRelativeURL(t *testing.T) {
 	if err != nil || got != "https://hub.example/rails/active_storage/blobs/redirect/x" {
 		t.Fatalf("%s %v", got, err)
 	}
+}
+
+func TestResolveKeepsAbsoluteStationURL(t *testing.T) {
+	const raw = "http://10.11.0.2:9000/media/clip.ts?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=abc"
+	got, err := Resolve("https://hub.example", raw)
+	if err != nil || got != raw {
+		t.Fatalf("%s %v", got, err)
+	}
+}
+
+func TestDownloadAbsoluteStationURLDoesNotJoinHub(t *testing.T) {
+	const raw = "http://10.11.0.2:9000/media/clip.ts?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=abc"
+	const hub = "https://hub.example"
+	var requested string
+	dir := t.TempDir()
+	c := New(dir)
+	c.HTTP.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		requested = r.URL.String()
+		if strings.HasPrefix(r.URL.String(), hub) {
+			t.Errorf("joined hub base: %s", r.URL.String())
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader("ts-bytes")),
+			Header:     make(http.Header),
+			Request:    r,
+		}, nil
+	})
+	item := Item{ID: 19, URL: raw, Mime: "video/mp2t"}
+	if err := c.Reconcile(context.Background(), hub, []Item{item}); err != nil {
+		t.Fatal(err)
+	}
+	if requested != raw {
+		t.Fatalf("downloaded %q", requested)
+	}
+	body, err := os.ReadFile(filepath.Join(dir, "19"))
+	if err != nil || string(body) != "ts-bytes" {
+		t.Fatalf("body %q err %v", body, err)
+	}
+	if !c.Ready(19, raw) {
+		t.Fatal("not ready")
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
 }
 
 func TestDownloadFollowsRedirectWithoutBearer(t *testing.T) {
