@@ -15,9 +15,10 @@ import (
 )
 
 func TestDownloadTimeoutAllowsSlowCellularTransfers(t *testing.T) {
-	// 15 MiB at ~10 KiB/s needs ~25 minutes; keep headroom above that floor.
-	if DownloadTimeout < 45*time.Minute {
-		t.Fatalf("DownloadTimeout=%s too short for cellular VPN", DownloadTimeout)
+	// 15 MiB at ~10 KiB/s needs ~25 minutes; 300 minutes covers larger clips
+	// on the same cellular VPN path.
+	if DownloadTimeout != 300*time.Minute {
+		t.Fatalf("DownloadTimeout=%s want 300m", DownloadTimeout)
 	}
 	if New(t.TempDir()).HTTP.Timeout != DownloadTimeout {
 		t.Fatal("HTTP client timeout must match DownloadTimeout")

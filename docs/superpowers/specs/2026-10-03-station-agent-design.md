@@ -269,7 +269,7 @@ array keeps that from mattering.
    match the current package URL is not ready, even if `media/<id>` still
    exists from the previous URL. The old bytes stay until the new download
    is renamed into place.
-5. Downloads run at most two at a time. One GET may take up to 60 minutes
+5. Downloads run at most two at a time. One GET may take up to 300 minutes
    (slow cellular VPN). Bytes go to `media/<id>.partial` and
    are renamed to `media/<id>` only when the response is complete (HTTP 200
    and the body fully read). After that rename, the cache writes `.url` and

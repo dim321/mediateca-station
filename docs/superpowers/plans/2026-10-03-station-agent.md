@@ -1857,7 +1857,7 @@ EOF
 - Create: `internal/cache/cache.go`
 - Create: `internal/cache/cache_test.go`
 
-Downloads use a client that never sets `Authorization` and follows at most five redirects. At most two downloads run at once. One GET may take up to 60 minutes. Bytes land in `<id>.partial` and are renamed only after a full HTTP 200. `.url` and `.mime` are written after the rename. `Reconcile` runs after package HTTP 200 and after HTTP 304 (Ready ids no-op; missing ids retry). It deletes ids absent from that package even if some other download failed. An id that is still wanted keeps its previous file when the new download fails.
+Downloads use a client that never sets `Authorization` and follows at most five redirects. At most two downloads run at once. One GET may take up to 300 minutes. Bytes land in `<id>.partial` and are renamed only after a full HTTP 200. `.url` and `.mime` are written after the rename. `Reconcile` runs after package HTTP 200 and after HTTP 304 (Ready ids no-op; missing ids retry). It deletes ids absent from that package even if some other download failed. An id that is still wanted keeps its previous file when the new download fails.
 
 - [ ] **Step 1: Write the failing test**
 
@@ -2093,7 +2093,7 @@ func New(dir string) *Cache {
 	return &Cache{
 		Dir: dir,
 		HTTP: &http.Client{
-			Timeout: 60 * time.Minute,
+			Timeout: 300 * time.Minute,
 			CheckRedirect: func(req *http.Request, via []*http.Request) error {
 				if len(via) >= 5 {
 					return errors.New("too many redirects")

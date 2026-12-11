@@ -22,10 +22,11 @@ type Item struct {
 }
 
 // DownloadTimeout caps one media GET. Cellular VPN links can sit near
-// 10 KiB/s; a ~15 MiB broadcast clip then needs ~25 minutes. The previous
-// 10-minute cap aborted those transfers, left a .partial, and with package
-// 304 skipping Reconcile the miss stayed sticky.
-const DownloadTimeout = 60 * time.Minute
+// 10 KiB/s; a ~15 MiB broadcast clip then needs ~25 minutes, and larger
+// clips need correspondingly longer. The previous 10-minute cap aborted
+// those transfers, left a .partial, and with package 304 skipping
+// Reconcile the miss stayed sticky.
+const DownloadTimeout = 300 * time.Minute
 
 type Cache struct {
 	Dir  string
