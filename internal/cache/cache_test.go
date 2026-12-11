@@ -14,6 +14,46 @@ import (
 	"time"
 )
 
+func TestDownloadTimeoutAllowsSlowCellularTransfers(t *testing.T) {
+	// 15 MiB at ~10 KiB/s needs ~25 minutes; keep headroom above that floor.
+	if DownloadTimeout < 45*time.Minute {
+		t.Fatalf("DownloadTimeout=%s too short for cellular VPN", DownloadTimeout)
+	}
+	if New(t.TempDir()).HTTP.Timeout != DownloadTimeout {
+		t.Fatal("HTTP client timeout must match DownloadTimeout")
+	}
+}
+
+func TestFailedDownloadRemovesPartial(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "8")
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte("abcd"))
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			t.Fatal("hijack")
+		}
+		conn, _, err := hj.Hijack()
+		if err != nil {
+			t.Fatal(err)
+		}
+		conn.Close()
+	}))
+	defer srv.Close()
+	dir := t.TempDir()
+	c := New(dir)
+	err := c.Reconcile(context.Background(), srv.URL, []Item{{ID: 52, URL: "/clip.ts", Mime: "video/mp2t"}})
+	if err == nil {
+		t.Fatal("expected truncated body error")
+	}
+	if _, statErr := os.Stat(filepath.Join(dir, "52.partial")); !os.IsNotExist(statErr) {
+		t.Fatal("partial should be removed after failed download")
+	}
+	if c.Ready(52, "/clip.ts") {
+		t.Fatal("failed download must not be ready")
+	}
+}
+
 func TestResolveJoinsRelativeURL(t *testing.T) {
 	got, err := Resolve("https://hub.example", "/rails/active_storage/blobs/redirect/x")
 	if err != nil || got != "https://hub.example/rails/active_storage/blobs/redirect/x" {

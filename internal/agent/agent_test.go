@@ -470,6 +470,70 @@ func TestPollFailureKeepsMedia(t *testing.T) {
 	}
 }
 
+func TestPollNotModifiedRetriesMissingCache(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if hits.Add(1) == 1 {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		_, _ = w.Write([]byte("ts-bytes"))
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	cfg := testCfg(dir)
+	cfg.HubBaseURL = srv.URL
+	start := time.Date(2026, 12, 11, 10, 27, 44, 0, time.UTC)
+	h := &fakeHub{pkg: pkgAt(start, 52, []int{7})}
+	a, _ := newTestAgent(t, cfg, h, &fakePlayer{})
+
+	a.poll(context.Background())
+	if a.cache.Ready(52, "/clip.ts") {
+		t.Fatal("first poll download should have failed")
+	}
+
+	h.notMod = true
+	a.poll(context.Background())
+	if !a.cache.Ready(52, "/clip.ts") {
+		t.Fatal("304 poll must retry missing media")
+	}
+	body, err := os.ReadFile(filepath.Join(dir, "media", "52"))
+	if err != nil || string(body) != "ts-bytes" {
+		t.Fatalf("body %q err %v", body, err)
+	}
+	if hits.Load() < 2 {
+		t.Fatalf("hits=%d want retry", hits.Load())
+	}
+}
+
+func TestPollNotModifiedSkipsReadyCache(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		_, _ = w.Write([]byte("ts-bytes"))
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	cfg := testCfg(dir)
+	cfg.HubBaseURL = srv.URL
+	start := time.Date(2026, 12, 11, 10, 27, 44, 0, time.UTC)
+	h := &fakeHub{pkg: pkgAt(start, 52, []int{7})}
+	a, _ := newTestAgent(t, cfg, h, &fakePlayer{})
+	a.poll(context.Background())
+	if !a.cache.Ready(52, "/clip.ts") {
+		t.Fatal("seed download")
+	}
+	before := hits.Load()
+
+	h.notMod = true
+	a.poll(context.Background())
+	if hits.Load() != before {
+		t.Fatalf("ready media re-downloaded: hits %d→%d", before, hits.Load())
+	}
+}
+
 func TestDrainDrops404AndKeepsNetworkError(t *testing.T) {
 	dir := t.TempDir()
 	h := &fakeHub{post: 404}

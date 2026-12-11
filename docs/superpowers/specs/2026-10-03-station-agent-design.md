@@ -254,7 +254,11 @@ array keeps that from mattering.
    first boot can play after the first package arrives and an offline reboot
    after a successful config poll uses `config.json`.
 2. Each poll: GET config, then GET package with the stored `If-None-Match`.
-3. HTTP 304 leaves the stored package and its files alone.
+3. HTTP 304 leaves the stored package JSON and etag alone, but still runs
+   cache reconcile against the in-memory package so a prior failed download
+   (timeout, non-200, truncated body) is retried. Ids that are already Ready
+   are no-ops. Without that retry, a miss stays sticky across every 304 until
+   the package etag finally changes.
 4. HTTP 200 from config replaces `config.json` only after the body parses.
    HTTP 200 from the package replaces `package.json` only after the body
    parses. The scheduler swaps in the new timeline before the cache deletes
@@ -265,7 +269,8 @@ array keeps that from mattering.
    match the current package URL is not ready, even if `media/<id>` still
    exists from the previous URL. The old bytes stay until the new download
    is renamed into place.
-5. Downloads run at most two at a time. Bytes go to `media/<id>.partial` and
+5. Downloads run at most two at a time. One GET may take up to 60 minutes
+   (slow cellular VPN). Bytes go to `media/<id>.partial` and
    are renamed to `media/<id>` only when the response is complete (HTTP 200
    and the body fully read). After that rename, the cache writes `.url` and
    `.mime`. A crash between the rename and the sidecars leaves the id not
