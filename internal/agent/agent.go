@@ -379,6 +379,11 @@ func (a *Agent) poll(ctx context.Context) {
 	if notMod {
 		a.reportPaused = false
 		a.log.Info("poll", "result", "not_modified")
+		// Package body unchanged, but a prior download may have failed
+		// (timeout, 5xx, truncated .partial). Ready items no-op inside
+		// Reconcile; missing ones must be retried or the miss stays sticky
+		// across every 304 until the etag finally moves.
+		a.reconcileCache(ctx)
 		a.afterPoll(ctx)
 		return
 	}
@@ -389,10 +394,17 @@ func (a *Agent) poll(ctx context.Context) {
 	}
 	a.reportPaused = false
 	a.log.Info("poll", "result", "package")
+	a.reconcileCache(ctx)
+	a.afterPoll(ctx)
+}
+
+func (a *Agent) reconcileCache(ctx context.Context) {
+	if a.cache == nil {
+		return
+	}
 	if err := a.cache.Reconcile(ctx, a.cfg.HubBaseURL, a.mediaItems()); err != nil {
 		a.log.Error("cache", "err", err.Error())
 	}
-	a.afterPoll(ctx)
 }
 
 func (a *Agent) afterPoll(ctx context.Context) {

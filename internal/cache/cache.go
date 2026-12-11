@@ -21,6 +21,13 @@ type Item struct {
 	Mime string
 }
 
+// DownloadTimeout caps one media GET. Cellular VPN links can sit near
+// 10 KiB/s; a ~15 MiB broadcast clip then needs ~25 minutes, and larger
+// clips need correspondingly longer. The previous 10-minute cap aborted
+// those transfers, left a .partial, and with package 304 skipping
+// Reconcile the miss stayed sticky.
+const DownloadTimeout = 300 * time.Minute
+
 type Cache struct {
 	Dir  string
 	HTTP *http.Client
@@ -31,7 +38,7 @@ func New(dir string) *Cache {
 	return &Cache{
 		Dir: dir,
 		HTTP: &http.Client{
-			Timeout: 10 * time.Minute,
+			Timeout: DownloadTimeout,
 			CheckRedirect: func(req *http.Request, via []*http.Request) error {
 				if len(via) >= 5 {
 					return errors.New("too many redirects")
@@ -148,13 +155,16 @@ func (c *Cache) download(ctx context.Context, item Item, resolved string) error 
 	}
 	if _, err := io.Copy(f, resp.Body); err != nil {
 		f.Close()
+		_ = os.Remove(partial)
 		return err
 	}
 	if err := f.Sync(); err != nil {
 		f.Close()
+		_ = os.Remove(partial)
 		return err
 	}
 	if err := f.Close(); err != nil {
+		_ = os.Remove(partial)
 		return err
 	}
 	if err := os.Rename(partial, c.final(item.ID)); err != nil {
