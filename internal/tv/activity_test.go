@@ -106,6 +106,55 @@ func TestScreenPlayerStartStreamLaunchesThenStarts(t *testing.T) {
 	}
 }
 
+func TestScreenPlayerReappliesOrientationOnOpen(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/api/start_stream" {
+			_, _ = w.Write([]byte(`{"ok":true}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"playing":false,"url":"http://192.168.33.1:8091/","buffer_ms":300}`))
+	}))
+	defer srv.Close()
+	r := &recRunner{}
+	p := ScreenPlayer{
+		Agent: &Agent{BaseURL: srv.URL, HTTP: srv.Client()},
+		Dev:   &Device{Serial: "192.168.33.114:5555", Orientation: "portrait", Runner: r},
+	}
+	if err := p.StartStream(context.Background(), "http://192.168.33.1:8091/", 300); err != nil {
+		t.Fatal(err)
+	}
+	if !r.hasSubslice("settings", "put", "system", "user_rotation", "1") {
+		t.Fatalf("expected portrait rotation before stream: %v", r.calls)
+	}
+	if !r.hasSubslice("settings", "put", "system", "accelerometer_rotation", "0") {
+		t.Fatalf("expected accelerometer lock: %v", r.calls)
+	}
+}
+
+func TestScreenPlayerSkipsOrientationWhenUnset(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/api/start_stream" {
+			_, _ = w.Write([]byte(`{"ok":true}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"playing":false,"url":"http://192.168.33.1:8091/","buffer_ms":300}`))
+	}))
+	defer srv.Close()
+	r := &recRunner{}
+	p := ScreenPlayer{
+		Agent: &Agent{BaseURL: srv.URL, HTTP: srv.Client()},
+		Dev:   &Device{Serial: "192.168.33.114:5555", Runner: r},
+	}
+	if err := p.StartStream(context.Background(), "http://192.168.33.1:8091/", 300); err != nil {
+		t.Fatal(err)
+	}
+	if r.hasSubslice("settings", "put") {
+		t.Fatalf("unexpected orientation apply: %v", r.calls)
+	}
+}
+
 func TestRecoverUsesStartStreamWhenActivityUp(t *testing.T) {
 	var started string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

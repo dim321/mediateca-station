@@ -100,6 +100,8 @@ type Agent struct {
 	wakefulnessFn func(ctx context.Context, serial string) (string, error)
 	reachableFn   func(ctx context.Context, serial string) bool
 	tvStatusFn    func(ctx context.Context, serial string) (tv.Status, error)
+	// setOrientationFn applies Hub screens[].orientation via ADB (nil = tv.Device).
+	setOrientationFn func(ctx context.Context, serial, orientation string) error
 
 	stateMu      sync.RWMutex
 	doneMu       sync.Mutex
@@ -133,6 +135,7 @@ func Run(ctx context.Context, cfg config.File) error {
 		}()
 	}
 	a.ensureBroadcasts(ctx)
+	a.applyScreenOrientations(ctx)
 	if a.air != nil {
 		go a.runHealthWatcher(ctx)
 	}
@@ -187,8 +190,12 @@ func newAgent(cfg config.File, h Hub, p Player, log *slog.Logger) (*Agent, error
 			NewTV: func(serial string) air.TV {
 				return tv.ScreenPlayer{
 					Agent: tv.NewAgent(serial),
-					Dev:   &tv.Device{Serial: serial, Runner: tv.ExecRunner{}},
-					Log:   log,
+					Dev: &tv.Device{
+						Serial:      serial,
+						Orientation: a.orientationForSerial(serial),
+						Runner:      tv.ExecRunner{},
+					},
+					Log: log,
 				}
 			},
 			MediaPath: a.cache.Path,
@@ -904,6 +911,11 @@ func (a *Agent) apply(ctx context.Context, serial string, cmd schedule.Command) 
 		a.log.Info("stop", "screen_id", cmd.ScreenID)
 	case schedule.KindStart:
 		started := a.now().UTC()
+		if orient := a.screenOrientation(cmd.ScreenID); orient != "" {
+			if err := a.setDisplayOrientation(ctx, serial, orient); err != nil {
+				a.log.Error("display orientation", "screen_id", cmd.ScreenID, "orientation", orient, "err", err.Error())
+			}
+		}
 		if a.air != nil {
 			screen, ok := a.screenByID(cmd.ScreenID)
 			if !ok || screen.StreamPort <= 0 {
@@ -1155,6 +1167,7 @@ func (a *Agent) storeConfig(cfg hub.Config) error {
 		a.log.Info("screen", "screen_id", screen.ID, "orientation", screen.Orientation, "name", screen.Name)
 	}
 	a.ensureBroadcasts(context.Background())
+	a.applyScreenOrientations(context.Background())
 	return nil
 }
 
@@ -1211,6 +1224,46 @@ func (a *Agent) applyTVMonitor(cfg hub.Config) {
 	if hw != nil {
 		hw.ApplyTVMonitor(cfg.TVMonitor)
 	}
+}
+
+func (a *Agent) screenOrientation(screenID int) string {
+	if a.hubCfg != nil {
+		for _, hs := range a.hubCfg.Screens {
+			if hs.ID == screenID && hs.Orientation != "" {
+				return hs.Orientation
+			}
+		}
+	}
+	return "landscape"
+}
+
+func (a *Agent) orientationForSerial(serial string) string {
+	for _, s := range a.screens() {
+		if s.ADBSerial == serial {
+			return a.screenOrientation(s.ScreenID)
+		}
+	}
+	return "landscape"
+}
+
+func (a *Agent) applyScreenOrientations(ctx context.Context) {
+	for _, screen := range a.screens() {
+		if screen.ADBSerial == "" {
+			continue
+		}
+		orient := a.screenOrientation(screen.ScreenID)
+		if err := a.setDisplayOrientation(ctx, screen.ADBSerial, orient); err != nil {
+			a.log.Error("display orientation", "screen_id", screen.ScreenID, "orientation", orient, "err", err.Error())
+		}
+	}
+}
+
+func (a *Agent) setDisplayOrientation(ctx context.Context, serial, orientation string) error {
+	if a.setOrientationFn != nil {
+		return a.setOrientationFn(ctx, serial, orientation)
+	}
+	d := &tv.Device{Serial: serial, Runner: tv.ExecRunner{}}
+	return d.SetDisplayOrientation(ctx, orientation)
 }
 
 func (a *Agent) runHealthWatcher(ctx context.Context) {
@@ -1276,8 +1329,12 @@ func (a *Agent) tvHealthClient(screenID int) health.ScreenClient {
 	return &tvScreenClient{
 		player: tv.ScreenPlayer{
 			Agent: tv.NewAgent(serial),
-			Dev:   &tv.Device{Serial: serial, Runner: tv.ExecRunner{}},
-			Log:   a.log,
+			Dev: &tv.Device{
+				Serial:      serial,
+				Orientation: a.screenOrientation(screenID),
+				Runner:      tv.ExecRunner{},
+			},
+			Log: a.log,
 		},
 		streamURL: func() string {
 			u, ok := a.streamURL(screenID)

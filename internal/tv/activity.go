@@ -84,6 +84,11 @@ func (p ScreenPlayer) Recover(ctx context.Context, streamURL string, bufferMs in
 }
 
 func (p ScreenPlayer) open(ctx context.Context, streamURL string, bufferMs int) error {
+	if p.Dev != nil && p.Dev.Orientation != "" {
+		if err := p.Dev.SetDisplayOrientation(ctx, p.Dev.Orientation); err != nil && p.Log != nil {
+			p.Log.Error("display orientation", "serial", p.Dev.Serial, "orientation", p.Dev.Orientation, "err", err.Error())
+		}
+	}
 	launched, err := EnsureActivity(ctx, p.Agent, p.Dev, streamURL, bufferMs)
 	if err != nil {
 		return err

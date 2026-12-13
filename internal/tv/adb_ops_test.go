@@ -433,6 +433,98 @@ func TestConnect(t *testing.T) {
 	}
 }
 
+func TestDisplayRotation(t *testing.T) {
+	cases := []struct {
+		in     string
+		want   int
+		wantOK bool
+	}{
+		{"landscape", 0, true},
+		{"Landscape", 0, true},
+		{"", 0, true},
+		{"  ", 0, true},
+		{"portrait", 1, true},
+		{"Portrait", 1, true},
+		{"square", 0, false},
+		{"upside-down", 0, false},
+	}
+	for _, tc := range cases {
+		got, ok := DisplayRotation(tc.in)
+		if ok != tc.wantOK || got != tc.want {
+			t.Fatalf("in=%q got=%d ok=%v want=%d wantOK=%v", tc.in, got, ok, tc.want, tc.wantOK)
+		}
+	}
+}
+
+func TestSetDisplayOrientationPortrait(t *testing.T) {
+	r := &recRunner{}
+	d := &Device{Serial: "192.168.33.182:5555", Runner: r}
+	if err := d.SetDisplayOrientation(context.Background(), "portrait"); err != nil {
+		t.Fatal(err)
+	}
+	if !r.hasSubslice("connect", "192.168.33.182:5555") {
+		t.Fatalf("connect %v", r.calls)
+	}
+	if !r.hasSubslice("settings", "put", "system", "accelerometer_rotation", "0") {
+		t.Fatalf("accelerometer %v", r.calls)
+	}
+	if !r.hasSubslice("settings", "put", "system", "user_rotation", "1") {
+		t.Fatalf("user_rotation %v", r.calls)
+	}
+}
+
+func TestSetDisplayOrientationLandscape(t *testing.T) {
+	r := &recRunner{}
+	d := &Device{Serial: "10.0.0.5:5555", Runner: r}
+	if err := d.SetDisplayOrientation(context.Background(), "landscape"); err != nil {
+		t.Fatal(err)
+	}
+	if !r.hasSubslice("settings", "put", "system", "user_rotation", "0") {
+		t.Fatalf("%v", r.calls)
+	}
+}
+
+func TestSetDisplayOrientationIdempotent(t *testing.T) {
+	r := &recRunner{}
+	d := &Device{Serial: "1.2.3.4:5555", Runner: r}
+	for i := 0; i < 2; i++ {
+		if err := d.SetDisplayOrientation(context.Background(), "portrait"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	n := 0
+	for _, call := range r.calls {
+		if subslice(call, []string{"settings", "put", "system", "user_rotation", "1"}) {
+			n++
+		}
+	}
+	if n != 2 {
+		t.Fatalf("user_rotation calls=%d want 2; %v", n, r.calls)
+	}
+}
+
+func TestSetDisplayOrientationUnknown(t *testing.T) {
+	r := &recRunner{}
+	d := &Device{Serial: "1.2.3.4:5555", Runner: r}
+	if err := d.SetDisplayOrientation(context.Background(), "diagonal"); err == nil {
+		t.Fatal("expected error")
+	}
+	if len(r.calls) != 0 {
+		t.Fatalf("adb before validation: %v", r.calls)
+	}
+}
+
+func TestSetDisplayOrientationConnectError(t *testing.T) {
+	r := &recRunner{err: errors.New("offline")}
+	d := &Device{Serial: "1.2.3.4:5555", Runner: r}
+	if err := d.SetDisplayOrientation(context.Background(), "portrait"); err == nil {
+		t.Fatal("expected error")
+	}
+	if r.hasSubslice("settings", "put") {
+		t.Fatalf("settings after connect fail: %v", r.calls)
+	}
+}
+
 func TestWakePropagatesRunnerError(t *testing.T) {
 	r := &recRunner{err: errors.New("adb down")}
 	d := &Device{Serial: "x:5555", Runner: r}

@@ -53,8 +53,11 @@ func DefaultWOL(mac string) error {
 type Device struct {
 	Serial string
 	MAC    string
-	Runner Runner
-	WOL    func(mac string) error
+	// Orientation is the Hub screen orientation ("landscape" | "portrait").
+	// ScreenPlayer re-applies it on connect/playback so a rebooted TV recovers.
+	Orientation string
+	Runner      Runner
+	WOL         func(mac string) error
 }
 
 func (d *Device) runner() Runner {
@@ -66,6 +69,35 @@ func (d *Device) runner() Runner {
 
 func (d *Device) Connect(ctx context.Context) error {
 	return d.runner().Run(ctx, "adb", "connect", d.Serial)
+}
+
+// DisplayRotation maps Hub screen orientation to Android user_rotation.
+// landscape (and empty) → 0; portrait → 1 (90°). Unknown values are false.
+func DisplayRotation(orientation string) (int, bool) {
+	switch strings.ToLower(strings.TrimSpace(orientation)) {
+	case "", "landscape":
+		return 0, true
+	case "portrait":
+		return 1, true
+	default:
+		return 0, false
+	}
+}
+
+// SetDisplayOrientation locks system display rotation via ADB settings.
+// accelerometer_rotation is forced off so the TV does not fight Hub orientation.
+func (d *Device) SetDisplayOrientation(ctx context.Context, orientation string) error {
+	rot, ok := DisplayRotation(orientation)
+	if !ok {
+		return fmt.Errorf("unknown orientation %q", orientation)
+	}
+	if err := d.Connect(ctx); err != nil {
+		return err
+	}
+	if err := d.runner().Run(ctx, "adb", "-s", d.Serial, "shell", "settings", "put", "system", "accelerometer_rotation", "0"); err != nil {
+		return err
+	}
+	return d.runner().Run(ctx, "adb", "-s", d.Serial, "shell", "settings", "put", "system", "user_rotation", strconv.Itoa(rot))
 }
 
 // AndroidTV reports whether the device is an Android TV / media box.

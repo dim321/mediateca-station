@@ -60,8 +60,10 @@ itself (the screens are Android TVs).
   not played. A serial whose `screen_id` is absent from the latest hub config
   is not played. Both cases are logged at error level once per change, not on
   every tick.
-- **Orientation.** Hub config includes `landscape` or `portrait`. v1 logs it
-  and does not rotate the television. Mounting is physical.
+- **Orientation.** Hub config includes `landscape` or `portrait`. The station
+  applies it via ADB (`settings put system user_rotation`, auto-rotate off)
+  when config is stored and again on player reconnect. Mounting remains
+  physical; Hub stays the source of truth for which panel is portrait.
 - **HTTP for TVs.** Listens on `http_listen` (`host:port` from config). Every
   media path is `/m/<http_secret>/<media_id>`. Any other path, and a wrong
   secret, is 404 with an empty body. No directory listing. `http_secret` is a
