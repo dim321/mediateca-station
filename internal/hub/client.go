@@ -317,6 +317,17 @@ func (c *Client) UploadArtifact(ctx context.Context, uploadURL string, r io.Read
 	if contentType != "" {
 		req.Header.Set("Content-Type", contentType)
 	}
+	// Prefer an explicit Content-Length so Hub does not see a chunked body
+	// (ActionDispatch maps a missing Content-Length to 0 via content_length).
+	if req.ContentLength < 0 {
+		if seeker, ok := r.(io.Seeker); ok {
+			if size, seekErr := seeker.Seek(0, io.SeekEnd); seekErr == nil {
+				if _, seekErr = seeker.Seek(0, io.SeekStart); seekErr == nil {
+					req.ContentLength = size
+				}
+			}
+		}
+	}
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
 		return err

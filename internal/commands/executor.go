@@ -91,6 +91,9 @@ func (e *Executor) Run(ctx context.Context, cmd hub.Command) (res hub.CommandRes
 		}
 		var data []byte
 		data, err = dev.Screenshot(ctx)
+		if err == nil && !looksLikePNG(data) {
+			err = fmt.Errorf("screenshot_not_png")
+		}
 		if err == nil {
 			err = e.uploadBytes(ctx, cmd.Params, data, "image/png")
 		}
@@ -190,6 +193,12 @@ func (e *Executor) resolveAPK(ctx context.Context, params map[string]any) (path 
 		return dest, true, nil
 	}
 	return e.apkPath(), false, nil
+}
+
+var pngMagic = []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}
+
+func looksLikePNG(data []byte) bool {
+	return len(data) >= len(pngMagic) && bytes.Equal(data[:len(pngMagic)], pngMagic)
 }
 
 func failResult(id, msg string) hub.CommandResult {

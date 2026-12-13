@@ -389,19 +389,22 @@ func compactJSON(t *testing.T, raw []byte) string {
 
 func TestUploadArtifact(t *testing.T) {
 	var method, ct string
+	var length int64
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		method = r.Method
 		ct = r.Header.Get("Content-Type")
+		length = r.ContentLength
 		io.Copy(io.Discard, r.Body)
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer srv.Close()
 	c := New(srv.URL, "tok")
 	c.HTTP = srv.Client()
-	if err := c.UploadArtifact(context.Background(), srv.URL+"/upload", strings.NewReader("png-bytes"), "image/png"); err != nil {
+	body := "png-bytes"
+	if err := c.UploadArtifact(context.Background(), srv.URL+"/upload", strings.NewReader(body), "image/png"); err != nil {
 		t.Fatal(err)
 	}
-	if method != http.MethodPut || ct != "image/png" {
-		t.Fatalf("method=%s ct=%s", method, ct)
+	if method != http.MethodPut || ct != "image/png" || length != int64(len(body)) {
+		t.Fatalf("method=%s ct=%s length=%d", method, ct, length)
 	}
 }

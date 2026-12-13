@@ -71,7 +71,7 @@ func (f *fakeDev) Screenshot(context.Context) ([]byte, error) {
 	if f.shotData != nil {
 		return f.shotData, nil
 	}
-	return []byte("png"), nil
+	return append(append([]byte{}, pngMagic...), []byte("payload")...), nil
 }
 
 func (f *fakeDev) Record(_ context.Context, seconds int, dest string) error {
@@ -226,7 +226,8 @@ func TestExecutorInstallAPKRejectsHTTPURL(t *testing.T) {
 }
 
 func TestExecutorScreenshotUpload(t *testing.T) {
-	dev := &fakeDev{shotData: []byte("img")}
+	shot := append(append([]byte{}, pngMagic...), []byte("img")...)
+	dev := &fakeDev{shotData: shot}
 	var uploaded bytes.Buffer
 	ex := testExecutor(&fakeTV{}, dev)
 	ex.Upload = func(_ context.Context, url string, r io.Reader, ct string) error {
@@ -240,8 +241,25 @@ func TestExecutorScreenshotUpload(t *testing.T) {
 		ID: "c1", ScreenID: 7, Type: "screenshot",
 		Params: map[string]any{"upload_url": "https://hub/upload"},
 	})
-	if !res.OK || dev.screenshots != 1 || uploaded.String() != "img" {
+	if !res.OK || dev.screenshots != 1 || !bytes.Equal(uploaded.Bytes(), shot) {
 		t.Fatalf("%+v shots=%d body=%q", res, dev.screenshots, uploaded.String())
+	}
+}
+
+func TestExecutorScreenshotRejectsNonPNG(t *testing.T) {
+	dev := &fakeDev{shotData: []byte("<html>error</html>")}
+	uploads := 0
+	ex := testExecutor(&fakeTV{}, dev)
+	ex.Upload = func(context.Context, string, io.Reader, string) error {
+		uploads++
+		return nil
+	}
+	res := ex.Run(context.Background(), hub.Command{
+		ID: "c1", ScreenID: 7, Type: "screenshot",
+		Params: map[string]any{"upload_url": "https://hub/upload"},
+	})
+	if res.OK || res.Error == nil || *res.Error != "screenshot_not_png" || uploads != 0 {
+		t.Fatalf("%+v uploads=%d", res, uploads)
 	}
 }
 
