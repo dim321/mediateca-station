@@ -1304,4 +1304,138 @@ func (r *adbCallRunner) saw(parts ...string) bool {
 	return false
 }
 
+func TestStoreConfigAppliesScreenOrientations(t *testing.T) {
+	dir := t.TempDir()
+	cfg := voxelTestCfg(dir)
+	cfg.Screens = nil
+	a, _ := newTestAgent(t, cfg, &fakeHub{}, &fakePlayer{})
+	var calls [][2]string
+	a.setOrientationFn = func(_ context.Context, serial, orientation string) error {
+		calls = append(calls, [2]string{serial, orientation})
+		return nil
+	}
+	hubCfg := hub.Config{
+		StationID:         3,
+		OfflineCacheHours: 24,
+		Screens: []hub.Screen{
+			{ID: 7, Name: "Entrance", Orientation: "landscape", ADBSerial: "192.168.33.182:5555", StreamPort: 8091},
+			{ID: 8, Name: "Window", Orientation: "portrait", ADBSerial: "192.168.33.183:5555", StreamPort: 8092},
+			{ID: 9, Name: "Unwired", Orientation: "portrait"},
+		},
+	}
+	if err := a.storeConfig(hubCfg); err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) != 2 {
+		t.Fatalf("calls=%v", calls)
+	}
+	want := map[string]string{
+		"192.168.33.182:5555": "landscape",
+		"192.168.33.183:5555": "portrait",
+	}
+	for _, c := range calls {
+		if want[c[0]] != c[1] {
+			t.Fatalf("got %v want %v", calls, want)
+		}
+		delete(want, c[0])
+	}
+	if len(want) != 0 {
+		t.Fatalf("missing %v", want)
+	}
+
+	// Unchanged config must not re-apply (idempotent skip on equal raw).
+	calls = nil
+	if err := a.storeConfig(hubCfg); err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) != 0 {
+		t.Fatalf("re-apply on unchanged config: %v", calls)
+	}
+}
+
+func TestStoreConfigOrientationChangeReapplies(t *testing.T) {
+	dir := t.TempDir()
+	cfg := voxelTestCfg(dir)
+	cfg.Screens = nil
+	a, _ := newTestAgent(t, cfg, &fakeHub{}, &fakePlayer{})
+	var calls []string
+	a.setOrientationFn = func(_ context.Context, _, orientation string) error {
+		calls = append(calls, orientation)
+		return nil
+	}
+	first := hub.Config{Screens: []hub.Screen{
+		{ID: 7, Orientation: "landscape", ADBSerial: "192.168.33.182:5555", StreamPort: 8091},
+	}}
+	if err := a.storeConfig(first); err != nil {
+		t.Fatal(err)
+	}
+	second := hub.Config{Screens: []hub.Screen{
+		{ID: 7, Orientation: "portrait", ADBSerial: "192.168.33.182:5555", StreamPort: 8091},
+	}}
+	if err := a.storeConfig(second); err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) != 2 || calls[0] != "landscape" || calls[1] != "portrait" {
+		t.Fatalf("calls=%v", calls)
+	}
+}
+
+func TestApplyScreenOrientationsUsesPersistedHubConfig(t *testing.T) {
+	dir := t.TempDir()
+	cfg := voxelTestCfg(dir)
+	cfg.Screens = nil
+	a, _ := newTestAgent(t, cfg, &fakeHub{}, &fakePlayer{})
+	a.hubCfg = &hub.Config{Screens: []hub.Screen{
+		{ID: 7, Orientation: "portrait", ADBSerial: "192.168.33.182:5555", StreamPort: 8091},
+	}}
+	var serial, orient string
+	a.setOrientationFn = func(_ context.Context, s, o string) error {
+		serial, orient = s, o
+		return nil
+	}
+	a.applyScreenOrientations(context.Background())
+	if serial != "192.168.33.182:5555" || orient != "portrait" {
+		t.Fatalf("serial=%q orient=%q", serial, orient)
+	}
+}
+
+func TestTickStartAppliesOrientationOnLabPath(t *testing.T) {
+	dir := t.TempDir()
+	start := time.Date(2026, 9, 2, 2, 0, 0, 0, time.UTC)
+	seedReady(t, dir, 19, "/clip.ts")
+	p := &fakePlayer{}
+	a, _ := newTestAgent(t, testCfg(dir), &fakeHub{post: 201}, p)
+	a.now = func() time.Time { return start }
+	a.pkg = ptrPkg(pkgAt(start, 19, []int{7}))
+	a.hubCfg = &hub.Config{Screens: []hub.Screen{
+		{ID: 7, Orientation: "portrait", Name: "Entrance"},
+	}}
+	var gotOrient string
+	a.setOrientationFn = func(_ context.Context, serial, orientation string) error {
+		if serial != "192.168.1.21:5555" {
+			t.Fatalf("serial %q", serial)
+		}
+		gotOrient = orientation
+		return nil
+	}
+	a.tick(context.Background())
+	if p.starts != 1 {
+		t.Fatalf("starts=%d", p.starts)
+	}
+	if gotOrient != "portrait" {
+		t.Fatalf("orient=%q", gotOrient)
+	}
+}
+
+func TestScreenOrientationDefaultsLandscape(t *testing.T) {
+	a := &Agent{}
+	if got := a.screenOrientation(7); got != "landscape" {
+		t.Fatalf("got %q", got)
+	}
+	a.hubCfg = &hub.Config{Screens: []hub.Screen{{ID: 7}}}
+	if got := a.screenOrientation(7); got != "landscape" {
+		t.Fatalf("empty hub orient got %q", got)
+	}
+}
+
 func ptrPkg(pkg hub.Package) *hub.Package { return &pkg }

@@ -23,7 +23,9 @@ On each Android TV:
 
 1. Install VLC from the store. The package name must be `org.videolan.vlc`.
 2. Enable network ADB. Note the serial as `host:5555`.
-3. Mount the set. This process does not rotate portrait versus landscape.
+3. Mount the set. Hub `screens[].orientation` drives Android `user_rotation`
+   over ADB (`portrait` → 1, `landscape` → 0) when config is applied and again
+   when the player reconnects.
 
 ## Mini-PC
 
