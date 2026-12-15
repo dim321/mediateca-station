@@ -3,3 +3,4 @@ config.yaml
 .superpowers/
 .worktrees/
 deploy/stations.tsv
+tmp/
