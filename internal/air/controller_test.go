@@ -253,11 +253,14 @@ func TestControllerMediaIDSwitchOnSharedPort(t *testing.T) {
 		t.Fatal(err)
 	}
 	time.Sleep(30 * time.Millisecond)
-	if openCalls.Load() != 2 {
-		t.Fatalf("OpenWriter after media switch=%d want 2", openCalls.Load())
+	if openCalls.Load() != 1 {
+		t.Fatalf("OpenWriter after media switch=%d want 1", openCalls.Load())
 	}
-	if len(tvs[sameMedia.Serial].urls) != 2 {
-		t.Fatalf("first screen StartStream calls=%d want 2", len(tvs[sameMedia.Serial].urls))
+	if closeCalls.Load() != 0 {
+		t.Fatalf("Close after media switch=%d want 0", closeCalls.Load())
+	}
+	if len(tvs[sameMedia.Serial].urls) != 1 {
+		t.Fatalf("first screen StartStream calls=%d want 1", len(tvs[sameMedia.Serial].urls))
 	}
 
 	joinNew := StartReq{ScreenID: 8, Serial: otherScreen.Serial, Port: port, MediaID: 20, Duration: 200 * time.Millisecond}
@@ -265,14 +268,140 @@ func TestControllerMediaIDSwitchOnSharedPort(t *testing.T) {
 		t.Fatal(err)
 	}
 	time.Sleep(30 * time.Millisecond)
-	if openCalls.Load() != 2 {
-		t.Fatalf("OpenWriter after second joins new media=%d want 2", openCalls.Load())
+	if openCalls.Load() != 1 {
+		t.Fatalf("OpenWriter after second joins new media=%d want 1", openCalls.Load())
 	}
-	if len(tvs[otherScreen.Serial].urls) != 2 {
-		t.Fatalf("second screen StartStream calls=%d want 2", len(tvs[otherScreen.Serial].urls))
+	if len(tvs[otherScreen.Serial].urls) != 1 {
+		t.Fatalf("second screen StartStream calls=%d want 1", len(tvs[otherScreen.Serial].urls))
+	}
+	if closeCalls.Load() != 0 {
+		t.Fatalf("Close before Stop=%d want 0", closeCalls.Load())
+	}
+	if err := c.Stop(ctx, sameMedia.Serial, sameMedia.ScreenID); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Stop(ctx, otherScreen.Serial, otherScreen.ScreenID); err != nil {
+		t.Fatal(err)
 	}
 	if closeCalls.Load() != 1 {
-		t.Fatalf("Close after media switch=%d want 1", closeCalls.Load())
+		t.Fatalf("Close after last Stop=%d want 1", closeCalls.Load())
+	}
+}
+
+func TestControllerMediaSwitchReusesWriterAndSkipsStartStream(t *testing.T) {
+	dir := t.TempDir()
+	media19 := filepath.Join(dir, "19")
+	media20 := filepath.Join(dir, "20")
+	if err := os.WriteFile(media19, []byte{0x47, 0x00}, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(media20, []byte{0x47, 0x01}, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var openCalls atomic.Int32
+	var closeCalls atomic.Int32
+	r, pipeW, _ := os.Pipe()
+	go io.Copy(io.Discard, r)
+	tracked := &countCloser{WriteCloser: pipeW, onClose: func() { closeCalls.Add(1) }}
+	tv := &memTV{}
+	c := &Controller{
+		OpenWriter: func(port int) (io.WriteCloser, error) {
+			openCalls.Add(1)
+			return tracked, nil
+		},
+		NewTV: func(serial string) TV { return tv },
+		MediaPath: func(id int) string {
+			if id == 20 {
+				return media20
+			}
+			return media19
+		},
+		StreamURL: func(screenID int) string { return "http://192.168.33.1:8091/" },
+		Pace:      "max",
+		ChunkSize: 18800,
+	}
+	ctx := context.Background()
+	first := StartReq{ScreenID: 7, Serial: "192.168.33.182:5555", Port: 8091, MediaID: 19, Duration: 200 * time.Millisecond}
+	if err := c.Start(ctx, first); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(30 * time.Millisecond)
+	next := StartReq{ScreenID: 7, Serial: first.Serial, Port: 8091, MediaID: 20, Duration: 200 * time.Millisecond}
+	if err := c.Start(ctx, next); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(30 * time.Millisecond)
+	tv.mu.Lock()
+	starts := len(tv.urls)
+	tv.mu.Unlock()
+	if openCalls.Load() != 1 {
+		t.Fatalf("OpenWriter=%d want 1", openCalls.Load())
+	}
+	if starts != 1 {
+		t.Fatalf("StartStream=%d want 1", starts)
+	}
+	if closeCalls.Load() != 0 {
+		t.Fatalf("Close before Stop=%d want 0", closeCalls.Load())
+	}
+	if err := c.Stop(ctx, first.Serial, first.ScreenID); err != nil {
+		t.Fatal(err)
+	}
+	if closeCalls.Load() != 1 || tv.stops != 1 {
+		t.Fatalf("after Stop close=%d stops=%d", closeCalls.Load(), tv.stops)
+	}
+}
+
+func TestControllerMediaSwitchMissingFileLeavesChannel(t *testing.T) {
+	dir := t.TempDir()
+	media19 := filepath.Join(dir, "19")
+	if err := os.WriteFile(media19, []byte{0x47, 0x00}, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var openCalls atomic.Int32
+	var closeCalls atomic.Int32
+	r, pipeW, _ := os.Pipe()
+	go io.Copy(io.Discard, r)
+	tracked := &countCloser{WriteCloser: pipeW, onClose: func() { closeCalls.Add(1) }}
+	tv := &memTV{}
+	c := &Controller{
+		OpenWriter: func(port int) (io.WriteCloser, error) {
+			openCalls.Add(1)
+			return tracked, nil
+		},
+		NewTV: func(serial string) TV { return tv },
+		MediaPath: func(id int) string {
+			if id == 20 {
+				return filepath.Join(dir, "missing-20")
+			}
+			return media19
+		},
+		StreamURL: func(screenID int) string { return "http://192.168.33.1:8091/" },
+		Pace:      "max",
+		ChunkSize: 18800,
+	}
+	ctx := context.Background()
+	first := StartReq{ScreenID: 7, Serial: "192.168.33.182:5555", Port: 8091, MediaID: 19, Duration: time.Second}
+	if err := c.Start(ctx, first); err != nil {
+		t.Fatal(err)
+	}
+	err := c.Start(ctx, StartReq{ScreenID: 7, Serial: first.Serial, Port: 8091, MediaID: 20, Duration: time.Second})
+	if err == nil {
+		t.Fatal("expected missing-file error")
+	}
+	if openCalls.Load() != 1 {
+		t.Fatalf("OpenWriter=%d want 1", openCalls.Load())
+	}
+	if closeCalls.Load() != 0 {
+		t.Fatalf("Close on missing next file=%d want 0 (no switch started)", closeCalls.Load())
+	}
+	c.mu.Lock()
+	left := c.channels[8091]
+	c.mu.Unlock()
+	if left == nil {
+		t.Fatal("channel should remain after failed open of next media")
+	}
+	if left.mediaID != 19 {
+		t.Fatalf("mediaID=%d want 19", left.mediaID)
 	}
 }
 
