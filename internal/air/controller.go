@@ -12,6 +12,8 @@ import (
 	"mediateca-station/internal/feeder"
 )
 
+const joinNullPackets = 100
+
 type TV interface {
 	StartStream(ctx context.Context, url string, bufferMs int) error
 	Stop(ctx context.Context) error
@@ -69,26 +71,59 @@ func (c *Controller) Start(ctx context.Context, req StartReq) error {
 		return c.startViewer(ctx, req)
 	}
 
-	var old *channel
+	// Live channel, different media: swap feed in place — keep writer, keep viewers,
+	// do not reopen StartStream for screens already on the channel URL.
 	if ch != nil {
-		old = ch
-		delete(c.channels, req.Port)
-	}
-	c.mu.Unlock()
+		_, alreadyViewer := ch.viewers[req.ScreenID]
+		ch.viewers[req.ScreenID] = req.Serial
+		oldCancel := ch.cancel
+		oldDone := ch.done
+		w := ch.writer
+		c.mu.Unlock()
 
-	var waitDone chan struct{}
-	var oldWriter io.WriteCloser
-	if old != nil {
-		waitDone = old.done
-		old.cancel()
-		oldWriter = old.writer
+		oldCancel()
+		<-oldDone
+
+		if err := (&feeder.Feeder{}).WriteNullPackets(w, joinNullPackets); err != nil {
+			c.teardownPort(req.Port, ch, w)
+			return err
+		}
+
+		feedCtx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+
+		c.mu.Lock()
+		cur := c.channels[req.Port]
+		if cur != ch {
+			c.mu.Unlock()
+			cancel()
+			return fmt.Errorf("stream port %d gone during media switch", req.Port)
+		}
+		ch.mediaID = req.MediaID
+		ch.cancel = cancel
+		ch.done = done
+		c.mu.Unlock()
+
+		feed := &feeder.Feeder{ChunkSize: c.ChunkSize, Pace: feeder.PaceMode(c.Pace)}
+		go func() {
+			defer close(done)
+			if err := feed.FeedFileDuration(feedCtx, path, w, req.Duration); err != nil && c.Log != nil {
+				c.Log.Error("feed", "screen_id", req.ScreenID, "media_id", req.MediaID, "err", err.Error())
+			}
+		}()
+		time.Sleep(100 * time.Millisecond)
+
+		if alreadyViewer {
+			return nil
+		}
+		if err := c.startViewer(ctx, req); err != nil {
+			c.teardownPort(req.Port, ch, w)
+			return err
+		}
+		return nil
 	}
-	if waitDone != nil {
-		<-waitDone
-	}
-	if oldWriter != nil {
-		_ = oldWriter.Close()
-	}
+
+	c.mu.Unlock()
 
 	w, err := c.OpenWriter(req.Port)
 	if err != nil {
@@ -129,7 +164,7 @@ func (c *Controller) Start(ctx context.Context, req StartReq) error {
 
 	// Priming nulls so broadcast has TS before the TV agent probes the URL.
 	// Without bytes on the FIFO, broadcast accepts TCP but sends nothing → APK often returns 400.
-	if err := (&feeder.Feeder{}).WriteNullPackets(w, 100); err != nil {
+	if err := (&feeder.Feeder{}).WriteNullPackets(w, joinNullPackets); err != nil {
 		cancel()
 		_ = w.Close()
 		c.mu.Lock()
@@ -161,6 +196,29 @@ func (c *Controller) Start(ctx context.Context, req StartReq) error {
 		return err
 	}
 	return nil
+}
+
+// teardownPort cancels feed, closes writer, and drops the channel if it is still ch.
+func (c *Controller) teardownPort(port int, ch *channel, w io.WriteCloser) {
+	c.mu.Lock()
+	cur := c.channels[port]
+	var cancel context.CancelFunc
+	var done chan struct{}
+	if cur == ch {
+		cancel = ch.cancel
+		done = ch.done
+		delete(c.channels, port)
+	}
+	c.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if done != nil {
+		<-done
+	}
+	if w != nil {
+		_ = w.Close()
+	}
 }
 
 func (c *Controller) startViewer(ctx context.Context, req StartReq) error {
