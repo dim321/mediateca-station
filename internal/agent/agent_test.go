@@ -28,13 +28,14 @@ import (
 type fakeHub struct {
 	mu sync.Mutex
 
-	cfg    hub.Config
-	pkg    hub.Package
-	cfgErr error
-	pkgErr error
-	notMod bool
-	posts  []int
-	post   int
+	cfg     hub.Config
+	pkg     hub.Package
+	cfgErr  error
+	pkgErr  error
+	notMod  bool
+	posts   []int
+	post    int
+	cfgHold <-chan struct{}
 
 	commands       []hub.Command
 	fetchCmdErr    error
@@ -47,6 +48,9 @@ type fakeHub struct {
 }
 
 func (f *fakeHub) FetchConfig(context.Context) (hub.Config, error) {
+	if f.cfgHold != nil {
+		<-f.cfgHold
+	}
 	return f.cfg, f.cfgErr
 }
 
@@ -63,9 +67,18 @@ func (f *fakeHub) PostPlayEvent(context.Context, int, int, time.Time) (int, stri
 }
 
 func (f *fakeHub) PostTelemetry(_ context.Context, tel hub.Telemetry) error {
+	f.mu.Lock()
 	f.telePosts++
 	f.lastTelemetry = tel
-	return f.teleErr
+	err := f.teleErr
+	f.mu.Unlock()
+	return err
+}
+
+func (f *fakeHub) telemetryPosts() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.telePosts
 }
 
 func (f *fakeHub) FetchCommands(context.Context, string) (hub.CommandsResponse, error) {
@@ -913,6 +926,49 @@ func TestPollCommands401PausesReporting(t *testing.T) {
 	}
 }
 
+func TestTelemetryContinuesDuringBlockingPoll(t *testing.T) {
+	// Long reconcile/download used to block the main select, so telemetry
+	// ticks were dropped until cache finished. Telemetry runs on its own
+	// loop; a blocked poll must not freeze hub snapshots.
+	hold := make(chan struct{})
+	h := &fakeHub{}
+	h.cfgHold = hold
+
+	dir := t.TempDir()
+	cfg := testCfg(dir)
+	cfg.PollInterval = time.Hour
+	a, _ := newTestAgent(t, cfg, h, &fakePlayer{})
+	a.telemetryInterval = 20 * time.Millisecond
+	a.reachableFn = func(context.Context, string) bool { return false }
+	a.tvStatusFn = func(context.Context, string) (tv.Status, error) {
+		return tv.Status{}, errors.New("offline")
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- a.loop(ctx) }()
+
+	deadline := time.After(2 * time.Second)
+	for h.telemetryPosts() < 2 {
+		select {
+		case <-deadline:
+			close(hold)
+			cancel()
+			<-done
+			t.Fatalf("telemetry posts=%d while poll held; want >= 2", h.telemetryPosts())
+		case err := <-done:
+			close(hold)
+			t.Fatalf("loop exited early: %v", err)
+		default:
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	close(hold)
+	cancel()
+	<-done
+}
+
 func TestPostTelemetry401Pauses(t *testing.T) {
 	dir := t.TempDir()
 	h := &fakeHub{teleErr: hub.ErrUnauthorized}
@@ -929,8 +985,8 @@ func TestPostTelemetrySkipsWhenPaused(t *testing.T) {
 	a, _ := newTestAgent(t, testCfg(dir), h, &fakePlayer{})
 	a.reportPaused = true
 	a.postTelemetry(context.Background())
-	if h.telePosts != 0 {
-		t.Fatalf("telePosts=%d", h.telePosts)
+	if h.telemetryPosts() != 0 {
+		t.Fatalf("telePosts=%d", h.telemetryPosts())
 	}
 }
 
