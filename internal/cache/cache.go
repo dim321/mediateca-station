@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -28,17 +29,28 @@ type Item struct {
 // Reconcile the miss stayed sticky.
 const DownloadTimeout = 300 * time.Minute
 
+// StallTimeout aborts a media GET that makes no byte progress. A half-open
+// or dead TCP path can otherwise hold one of the two download slots until
+// DownloadTimeout (hours), freezing the rest of Reconcile. Slow-but-steady
+// links keep resetting the idle timer on every read.
+const StallTimeout = 5 * time.Minute
+
 type Cache struct {
 	Dir  string
 	HTTP *http.Client
-	sem  chan struct{}
+	// Stall is the no-progress abort; zero means StallTimeout.
+	Stall time.Duration
+	sem   chan struct{}
 }
 
 func New(dir string) *Cache {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.ResponseHeaderTimeout = StallTimeout
 	return &Cache{
 		Dir: dir,
 		HTTP: &http.Client{
-			Timeout: DownloadTimeout,
+			Timeout:   DownloadTimeout,
+			Transport: tr,
 			CheckRedirect: func(req *http.Request, via []*http.Request) error {
 				if len(via) >= 5 {
 					return errors.New("too many redirects")
@@ -49,6 +61,13 @@ func New(dir string) *Cache {
 		},
 		sem: make(chan struct{}, 2),
 	}
+}
+
+func (c *Cache) stallTimeout() time.Duration {
+	if c.Stall > 0 {
+		return c.Stall
+	}
+	return StallTimeout
 }
 
 func Resolve(base, raw string) (string, error) {
@@ -136,6 +155,8 @@ func (c *Cache) download(ctx context.Context, item Item, resolved string) error 
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, resolved, nil)
 	if err != nil {
 		return err
@@ -153,7 +174,7 @@ func (c *Cache) download(ctx context.Context, item Item, resolved string) error 
 	if err != nil {
 		return err
 	}
-	if _, err := io.Copy(f, resp.Body); err != nil {
+	if _, err := copyWithStall(ctx, cancel, f, resp.Body, c.stallTimeout()); err != nil {
 		f.Close()
 		_ = os.Remove(partial)
 		return err
@@ -174,6 +195,63 @@ func (c *Cache) download(ctx context.Context, item Item, resolved string) error 
 		return err
 	}
 	return os.WriteFile(c.sidecar(item.ID, ".mime"), []byte(item.Mime), 0o600)
+}
+
+// copyWithStall is io.Copy plus an idle abort: if src yields no bytes for
+// idle, cancel is called so the HTTP request (and blocked Read) unwinds.
+func copyWithStall(ctx context.Context, cancel context.CancelFunc, dst io.Writer, src io.Reader, idle time.Duration) (int64, error) {
+	if idle <= 0 {
+		return io.Copy(dst, src)
+	}
+	var last atomic.Int64
+	last.Store(time.Now().UnixNano())
+	stop := make(chan struct{})
+	defer close(stop)
+	go func() {
+		t := time.NewTicker(time.Second)
+		defer t.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				if time.Since(time.Unix(0, last.Load())) > idle {
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+	buf := make([]byte, 32*1024)
+	var written int64
+	for {
+		nr, er := src.Read(buf)
+		if nr > 0 {
+			last.Store(time.Now().UnixNano())
+			nw, ew := dst.Write(buf[0:nr])
+			if nw < 0 || nr < nw {
+				nw = 0
+				if ew == nil {
+					ew = errors.New("invalid write result")
+				}
+			}
+			written += int64(nw)
+			if ew != nil {
+				return written, ew
+			}
+			if nr != nw {
+				return written, io.ErrShortWrite
+			}
+		}
+		if er != nil {
+			if er == io.EOF {
+				return written, nil
+			}
+			return written, er
+		}
+	}
 }
 
 func (c *Cache) deleteMissing(want map[int]struct{}) error {

@@ -20,8 +20,90 @@ func TestDownloadTimeoutAllowsSlowCellularTransfers(t *testing.T) {
 	if DownloadTimeout != 300*time.Minute {
 		t.Fatalf("DownloadTimeout=%s want 300m", DownloadTimeout)
 	}
-	if New(t.TempDir()).HTTP.Timeout != DownloadTimeout {
+	if StallTimeout != 5*time.Minute {
+		t.Fatalf("StallTimeout=%s want 5m", StallTimeout)
+	}
+	c := New(t.TempDir())
+	if c.HTTP.Timeout != DownloadTimeout {
 		t.Fatal("HTTP client timeout must match DownloadTimeout")
+	}
+	tr, ok := c.HTTP.Transport.(*http.Transport)
+	if !ok || tr.ResponseHeaderTimeout != StallTimeout {
+		t.Fatal("ResponseHeaderTimeout must match StallTimeout")
+	}
+}
+
+func TestDownloadAbortsOnBodyStall(t *testing.T) {
+	started := make(chan struct{}, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			t.Fatal("flusher")
+		}
+		_, _ = w.Write([]byte("ab"))
+		flusher.Flush()
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		select {
+		case <-r.Context().Done():
+		case <-time.After(30 * time.Second):
+			t.Error("request was not canceled after stall")
+		}
+	}))
+	defer srv.Close()
+	dir := t.TempDir()
+	c := New(dir)
+	c.Stall = 200 * time.Millisecond
+	start := time.Now()
+	err := c.Reconcile(context.Background(), srv.URL, []Item{{ID: 52, URL: "/clip.ts", Mime: "video/mp2t"}})
+	if err == nil {
+		t.Fatal("expected stall abort")
+	}
+	if time.Since(start) > 5*time.Second {
+		t.Fatalf("stall abort took %s, want well under DownloadTimeout", time.Since(start))
+	}
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("handler never started body")
+	}
+	if _, statErr := os.Stat(filepath.Join(dir, "52.partial")); !os.IsNotExist(statErr) {
+		t.Fatal("partial should be removed after stall")
+	}
+	if c.Ready(52, "/clip.ts") {
+		t.Fatal("stalled download must not be ready")
+	}
+}
+
+func TestDownloadAllowsSlowButSteadyProgress(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			t.Fatal("flusher")
+		}
+		for i := 0; i < 5; i++ {
+			_, _ = w.Write([]byte("x"))
+			flusher.Flush()
+			time.Sleep(80 * time.Millisecond)
+		}
+	}))
+	defer srv.Close()
+	dir := t.TempDir()
+	c := New(dir)
+	c.Stall = 250 * time.Millisecond
+	if err := c.Reconcile(context.Background(), srv.URL, []Item{{ID: 7, URL: "/slow.ts", Mime: "video/mp2t"}}); err != nil {
+		t.Fatal(err)
+	}
+	body, err := os.ReadFile(filepath.Join(dir, "7"))
+	if err != nil || string(body) != "xxxxx" {
+		t.Fatalf("body %q err %v", body, err)
+	}
+	if !c.Ready(7, "/slow.ts") {
+		t.Fatal("slow steady download must be ready")
 	}
 }
 
