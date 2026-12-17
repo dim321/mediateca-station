@@ -299,12 +299,15 @@ func (a *Agent) ensureBroadcasts(ctx context.Context) {
 func (a *Agent) loop(ctx context.Context) error {
 	poll := time.NewTicker(a.cfg.PollInterval)
 	defer poll.Stop()
-	teleInterval := a.effectiveTelemetryInterval()
-	tele := time.NewTicker(teleInterval)
-	defer tele.Stop()
 
 	schedule := time.NewTimer(time.Until(a.wake(a.now())))
 	defer schedule.Stop()
+
+	// Telemetry must not share the select with poll: reconcileCache waits
+	// on every media download (sem=2, up to DownloadTimeout), and a stuck
+	// or merely slow channel would otherwise freeze hub snapshots for the
+	// whole transfer. Own goroutine keeps posting while cache fills.
+	go a.telemetryLoop(ctx)
 
 	a.poll(ctx)
 	a.tick(ctx)
@@ -316,20 +319,32 @@ func (a *Agent) loop(ctx context.Context) error {
 			return nil
 		case <-poll.C:
 			a.poll(ctx)
-			if next := a.effectiveTelemetryInterval(); next != teleInterval {
-				tele.Stop()
-				teleInterval = next
-				tele = time.NewTicker(teleInterval)
-			}
 			a.tick(ctx)
 			a.drain(ctx)
 			resetScheduleTimer(schedule, a.wake(a.now()))
-		case <-tele.C:
-			go a.postTelemetry(ctx)
 		case <-schedule.C:
 			a.tick(ctx)
 			a.drain(ctx)
 			resetScheduleTimer(schedule, a.wake(a.now()))
+		}
+	}
+}
+
+func (a *Agent) telemetryLoop(ctx context.Context) {
+	interval := a.effectiveTelemetryInterval()
+	tele := time.NewTicker(interval)
+	defer tele.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tele.C:
+			if next := a.effectiveTelemetryInterval(); next != interval {
+				tele.Stop()
+				interval = next
+				tele = time.NewTicker(interval)
+			}
+			a.postTelemetry(ctx)
 		}
 	}
 }
