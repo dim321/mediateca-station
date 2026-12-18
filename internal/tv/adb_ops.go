@@ -13,6 +13,11 @@ const (
 	recordRemotePath = "/sdcard/.mediateca_screenrecord.mp4"
 	VoxelPackage     = "com.voxel.mediastream"
 	mainActivity     = VoxelPackage + "/.MainActivity"
+
+	reconnectBackoff1 = 1 * time.Second
+	reconnectBackoff2 = 2 * time.Second
+	reconnectBackoff3 = 4 * time.Second
+	wolSettle         = 5 * time.Second
 )
 
 type Runner interface {
@@ -58,6 +63,8 @@ type Device struct {
 	Orientation string
 	Runner      Runner
 	WOL         func(mac string) error
+	// Pause waits between reconnect/WOL attempts. Tests inject a no-op.
+	Pause func(time.Duration)
 }
 
 func (d *Device) runner() Runner {
@@ -69,6 +76,100 @@ func (d *Device) runner() Runner {
 
 func (d *Device) Connect(ctx context.Context) error {
 	return d.runner().Run(ctx, "adb", "connect", d.Serial)
+}
+
+func (d *Device) Disconnect(ctx context.Context) error {
+	return d.runner().Run(ctx, "adb", "disconnect", d.Serial)
+}
+
+func (d *Device) pause(dur time.Duration) {
+	if d.Pause != nil {
+		d.Pause(dur)
+		return
+	}
+	time.Sleep(dur)
+}
+
+// adbUnavailable reports stale network-ADB states that need disconnect/reconnect
+// (common on Xiaomi after KEYCODE_SLEEP).
+func adbUnavailable(err error) bool {
+	if err == nil {
+		return false
+	}
+	s := strings.ToLower(err.Error())
+	return strings.Contains(s, "offline") || strings.Contains(s, "not found")
+}
+
+// ensureReady connects and requires adb get-state == "device".
+// A successful connect with state offline/unauthorized is still an error.
+func (d *Device) ensureReady(ctx context.Context) error {
+	if err := d.Connect(ctx); err != nil {
+		return err
+	}
+	out, err := d.runner().RunOut(ctx, "adb", "-s", d.Serial, "get-state")
+	if err != nil {
+		return err
+	}
+	state := strings.TrimSpace(string(out))
+	if !strings.EqualFold(state, "device") {
+		return fmt.Errorf("adb: device offline: get-state %s", state)
+	}
+	return nil
+}
+
+func (d *Device) reconnectOnce(ctx context.Context, wait time.Duration) error {
+	_ = d.Disconnect(ctx)
+	d.pause(wait)
+	return d.ensureReady(ctx)
+}
+
+// reconnectWithBackoff tries disconnect→pause→connect up to three times (1s/2s/4s).
+func (d *Device) reconnectWithBackoff(ctx context.Context) error {
+	var last error
+	for _, wait := range []time.Duration{reconnectBackoff1, reconnectBackoff2, reconnectBackoff3} {
+		last = d.reconnectOnce(ctx, wait)
+		if last == nil {
+			return nil
+		}
+	}
+	return last
+}
+
+func (d *Device) wolAndReconnect(ctx context.Context) error {
+	if d.MAC == "" {
+		return fmt.Errorf("adb: device offline: no mac for WOL")
+	}
+	if err := d.wolFn()(d.MAC); err != nil {
+		return err
+	}
+	d.pause(wolSettle)
+	return d.ensureReady(ctx)
+}
+
+// recoverOnline brings ADB back when the TV went offline after sleep.
+// Offline/not-found: disconnect/reconnect with backoff, then WOL if MAC is set.
+// Other connect failures with MAC: WOL + settle (legacy path).
+func (d *Device) recoverOnline(ctx context.Context, first error) error {
+	err := first
+	if adbUnavailable(err) {
+		err = d.reconnectWithBackoff(ctx)
+		if err == nil {
+			return nil
+		}
+	}
+	if d.MAC == "" {
+		if err != nil {
+			return err
+		}
+		return first
+	}
+	if wolErr := d.wolAndReconnect(ctx); wolErr != nil {
+		if err != nil {
+			return err
+		}
+		return wolErr
+	}
+	return nil
 }
 
 // DisplayRotation maps Hub screen orientation to Android user_rotation.
@@ -154,19 +255,21 @@ func (d *Device) wolFn() func(string) error {
 }
 
 func (d *Device) Wake(ctx context.Context) error {
-	if err := d.Connect(ctx); err != nil {
-		if d.MAC == "" {
-			return err
-		}
-		if wolErr := d.wolFn()(d.MAC); wolErr != nil {
-			return err
-		}
-		if err := d.Connect(ctx); err != nil {
-			return err
+	if err := d.ensureReady(ctx); err != nil {
+		if rerr := d.recoverOnline(ctx, err); rerr != nil {
+			return rerr
 		}
 	}
 	if err := d.runner().Run(ctx, "adb", "-s", d.Serial, "shell", "input", "keyevent", "KEYCODE_WAKEUP"); err != nil {
-		return err
+		if !adbUnavailable(err) {
+			return err
+		}
+		if rerr := d.recoverOnline(ctx, err); rerr != nil {
+			return rerr
+		}
+		if err := d.runner().Run(ctx, "adb", "-s", d.Serial, "shell", "input", "keyevent", "KEYCODE_WAKEUP"); err != nil {
+			return err
+		}
 	}
 	if d.MAC == "" {
 		return nil
