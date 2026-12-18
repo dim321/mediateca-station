@@ -483,6 +483,239 @@ func TestPollFailureKeepsMedia(t *testing.T) {
 	}
 }
 
+func TestPollPackageErrorReconcilesExistingPackageAndRunsAfterPoll(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/clip-105.ts" {
+			hits.Add(1)
+			_, _ = w.Write([]byte("ts-105"))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	start := time.Date(2026, 12, 18, 5, 0, 0, 0, time.UTC)
+	raw := start.UTC().Format(time.RFC3339)
+	diskPkg := hub.Package{
+		HeaderETag: `"disk-v1"`,
+		Entries: []hub.Entry{{
+			Position:        1,
+			StartsAt:        &raw,
+			DurationSeconds: 30,
+			ScreenIDs:       []int{7},
+			Media:           hub.Media{ID: 105, URL: "/clip-105.ts", MimeType: "video/mp2t"},
+		}},
+	}
+	pkgBytes, err := json.Marshal(diskPkg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "package.json"), pkgBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := testCfg(dir)
+	cfg.HubBaseURL = srv.URL
+	h := &fakeHub{
+		cfg:    hub.Config{StationID: 1},
+		pkgErr: errors.New("context deadline exceeded"),
+		post:   201,
+		commands: []hub.Command{{
+			ID: "cmd_err_1", ScreenID: 7, Type: "restart_stream", IssuedAt: "2026-12-18T05:00:00Z",
+		}},
+	}
+	exec := &fakeCmdExec{}
+	a, _ := newTestAgent(t, cfg, h, &fakePlayer{})
+	a.cmdExec = exec
+
+	ev := report.Event{ScreenID: 7, MediaAssetID: 105, StartedAt: start}
+	if err := a.queue.Enqueue(ev, "7:105:2026-12-18T05:00:00Z"); err != nil {
+		t.Fatal(err)
+	}
+
+	a.poll(context.Background())
+
+	if !a.cache.Ready(105, "/clip-105.ts") {
+		t.Fatal("missing cache item must still reconcile when FetchPackage fails with a loaded package")
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("download hits=%d want 1", hits.Load())
+	}
+	if len(h.posts) != 1 || h.posts[0] != 201 {
+		t.Fatalf("play event drain did not run on FetchPackage error: posts=%v", h.posts)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		exec.mu.Lock()
+		runs := len(exec.runs)
+		exec.mu.Unlock()
+		h.mu.Lock()
+		results := len(h.commandResults)
+		h.mu.Unlock()
+		if runs == 1 && results == 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	exec.mu.Lock()
+	runs := append([]hub.Command(nil), exec.runs...)
+	exec.mu.Unlock()
+	h.mu.Lock()
+	posted := append([]hub.CommandResult(nil), h.commandResults...)
+	h.mu.Unlock()
+	if len(runs) != 1 || runs[0].ID != "cmd_err_1" {
+		t.Fatalf("commands did not run on FetchPackage error: runs=%+v", runs)
+	}
+	if len(posted) != 1 || !posted[0].OK {
+		t.Fatalf("command results=%+v", posted)
+	}
+}
+
+func TestPollPackageErrorWithoutPackageRunsAfterPollAndKeepsMedia(t *testing.T) {
+	dir := t.TempDir()
+	seedReady(t, dir, 19, "/clip.ts")
+	h := &fakeHub{
+		pkgErr: errors.New("timeout"),
+		post:   201,
+		commands: []hub.Command{{
+			ID: "cmd_nopkg", ScreenID: 7, Type: "wake", IssuedAt: "2026-12-18T05:00:00Z",
+		}},
+	}
+	exec := &fakeCmdExec{}
+	a, _ := newTestAgent(t, testCfg(dir), h, &fakePlayer{})
+	a.cmdExec = exec
+	ev := report.Event{ScreenID: 7, MediaAssetID: 19, StartedAt: time.Now().UTC()}
+	if err := a.queue.Enqueue(ev, "7:19:2026-12-18T05:00:00Z"); err != nil {
+		t.Fatal(err)
+	}
+
+	a.poll(context.Background())
+
+	if _, err := os.Stat(filepath.Join(dir, "media", "19")); err != nil {
+		t.Fatalf("existing media deleted without loaded package: %v", err)
+	}
+	if len(h.posts) != 1 || h.posts[0] != 201 {
+		t.Fatalf("drain did not run: posts=%v", h.posts)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		h.mu.Lock()
+		n := len(h.commandResults)
+		h.mu.Unlock()
+		if n == 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	h.mu.Lock()
+	posted := len(h.commandResults)
+	h.mu.Unlock()
+	if posted != 1 {
+		t.Fatalf("commands did not run without package: posted=%d", posted)
+	}
+}
+
+func TestLoopStartupReconcilesDiskPackageWithoutBlockingTelemetry(t *testing.T) {
+	dlStarted := make(chan struct{}, 1)
+	dlRelease := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/clip-108.ts" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		select {
+		case dlStarted <- struct{}{}:
+		default:
+		}
+		select {
+		case <-dlRelease:
+			_, _ = w.Write([]byte("ts-108"))
+		case <-r.Context().Done():
+		}
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	start := time.Date(2026, 12, 18, 5, 0, 0, 0, time.UTC)
+	raw := start.UTC().Format(time.RFC3339)
+	diskPkg := hub.Package{
+		HeaderETag: `"disk-startup"`,
+		Entries: []hub.Entry{{
+			Position:        1,
+			StartsAt:        &raw,
+			DurationSeconds: 30,
+			ScreenIDs:       []int{7},
+			Media:           hub.Media{ID: 108, URL: "/clip-108.ts", MimeType: "video/mp2t"},
+		}},
+	}
+	pkgBytes, err := json.Marshal(diskPkg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "package.json"), pkgBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := testCfg(dir)
+	cfg.HubBaseURL = srv.URL
+	cfg.PollInterval = time.Hour
+	h := &fakeHub{pkgErr: errors.New("hub package timeout")}
+	a, _ := newTestAgent(t, cfg, h, &fakePlayer{})
+	a.telemetryInterval = 20 * time.Millisecond
+	a.reachableFn = func(context.Context, string) bool { return false }
+	a.tvStatusFn = func(context.Context, string) (tv.Status, error) {
+		return tv.Status{}, errors.New("offline")
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- a.loop(ctx) }()
+
+	// Startup must begin reconciling the disk package immediately.
+	select {
+	case <-dlStarted:
+	case <-time.After(2 * time.Second):
+		close(dlRelease)
+		cancel()
+		<-done
+		t.Fatal("startup did not reconcile disk package")
+	}
+
+	// Telemetry must keep posting while startup reconcile waits on download (#22).
+	deadline := time.After(2 * time.Second)
+	for h.telemetryPosts() < 2 {
+		select {
+		case <-deadline:
+			close(dlRelease)
+			cancel()
+			<-done
+			t.Fatalf("telemetry posts=%d during startup reconcile; want >= 2", h.telemetryPosts())
+		default:
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+
+	close(dlRelease)
+	readyDeadline := time.After(2 * time.Second)
+	for !a.cache.Ready(108, "/clip-108.ts") {
+		select {
+		case <-readyDeadline:
+			cancel()
+			<-done
+			t.Fatal("disk package media did not become ready after download released")
+		default:
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+
+	cancel()
+	<-done
+}
+
 func TestPollNotModifiedRetriesMissingCache(t *testing.T) {
 	var hits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

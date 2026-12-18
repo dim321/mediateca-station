@@ -227,12 +227,13 @@ func (a *Agent) screens() []config.Screen {
 	if len(a.cfg.Screens) > 0 {
 		return a.cfg.Screens
 	}
-	if a.hubCfg == nil {
+	hubCfg := a.currentHubConfig()
+	if hubCfg == nil {
 		return nil
 	}
 	seen := map[int]struct{}{}
 	var out []config.Screen
-	for _, hs := range a.hubCfg.Screens {
+	for _, hs := range hubCfg.Screens {
 		if _, dup := seen[hs.ID]; dup {
 			continue
 		}
@@ -309,9 +310,20 @@ func (a *Agent) loop(ctx context.Context) error {
 	// whole transfer. Own goroutine keeps posting while cache fills.
 	go a.telemetryLoop(ctx)
 
+	// Reconcile a disk-loaded package on startup after telemetryLoop is
+	// running so missing media downloads start immediately even if the first
+	// FetchPackage is slow or fails, without stalling hub telemetry (#22).
+	if a.currentPackage() != nil {
+		a.reconcileCache(ctx)
+		if ctx.Err() != nil {
+			return nil
+		}
+	}
+
 	a.poll(ctx)
 	a.tick(ctx)
 	a.drain(ctx)
+	resetScheduleTimer(schedule, a.wake(a.now()))
 
 	for {
 		select {
@@ -371,6 +383,40 @@ func (a *Agent) effectiveTelemetryInterval() time.Duration {
 	return d
 }
 
+func (a *Agent) currentPackage() *hub.Package {
+	a.stateMu.RLock()
+	pkg := a.pkg
+	a.stateMu.RUnlock()
+	return pkg
+}
+
+func (a *Agent) currentETag() string {
+	a.stateMu.RLock()
+	etag := a.etag
+	a.stateMu.RUnlock()
+	return etag
+}
+
+func (a *Agent) currentHubConfig() *hub.Config {
+	a.stateMu.RLock()
+	cfg := a.hubCfg
+	a.stateMu.RUnlock()
+	return cfg
+}
+
+func (a *Agent) isReportPaused() bool {
+	a.stateMu.RLock()
+	paused := a.reportPaused
+	a.stateMu.RUnlock()
+	return paused
+}
+
+func (a *Agent) setReportPaused(paused bool) {
+	a.stateMu.Lock()
+	a.reportPaused = paused
+	a.stateMu.Unlock()
+}
+
 func (a *Agent) poll(ctx context.Context) {
 	cfg, err := a.hub.FetchConfig(ctx)
 	if errors.Is(err, hub.ErrUnauthorized) {
@@ -383,7 +429,7 @@ func (a *Agent) poll(ctx context.Context) {
 	} else {
 		cfgOK = &cfg
 	}
-	pkg, notMod, err := a.hub.FetchPackage(ctx, a.etag)
+	pkg, notMod, err := a.hub.FetchPackage(ctx, a.currentETag())
 	if errors.Is(err, hub.ErrUnauthorized) {
 		a.pauseToken()
 		return
@@ -393,19 +439,27 @@ func (a *Agent) poll(ctx context.Context) {
 		if cfgOK != nil {
 			_ = a.storeConfig(*cfgOK)
 		}
+		// Do not starve remote commands, play-event draining, or missing
+		// cache downloads for an already loaded package when FetchPackage fails.
+		a.afterPoll(ctx)
+		if a.currentPackage() != nil {
+			a.reconcileCache(ctx)
+		}
 		return
 	}
 	if cfgOK != nil {
 		_ = a.storeConfig(*cfgOK)
 	}
 	if notMod {
-		a.reportPaused = false
+		a.setReportPaused(false)
 		a.log.Info("poll", "result", "not_modified")
 		// Package body unchanged, but a prior download may have failed
 		// (timeout, 5xx, truncated .partial). Ready items no-op inside
 		// Reconcile; missing ones must be retried or the miss stays sticky
 		// across every 304 until the etag finally moves.
-		a.reconcileCache(ctx)
+		if a.currentPackage() != nil {
+			a.reconcileCache(ctx)
+		}
 		a.afterPoll(ctx)
 		return
 	}
@@ -414,14 +468,14 @@ func (a *Agent) poll(ctx context.Context) {
 		a.afterPoll(ctx)
 		return
 	}
-	a.reportPaused = false
+	a.setReportPaused(false)
 	a.log.Info("poll", "result", "package")
 	a.reconcileCache(ctx)
 	a.afterPoll(ctx)
 }
 
 func (a *Agent) reconcileCache(ctx context.Context) {
-	if a.cache == nil {
+	if a.cache == nil || a.currentPackage() == nil {
 		return
 	}
 	if err := a.cache.Reconcile(ctx, a.cfg.HubBaseURL, a.mediaItems()); err != nil {
@@ -430,7 +484,7 @@ func (a *Agent) reconcileCache(ctx context.Context) {
 }
 
 func (a *Agent) afterPoll(ctx context.Context) {
-	if !a.reportPaused {
+	if !a.isReportPaused() {
 		a.pollCommands(ctx)
 	}
 	a.drain(ctx)
@@ -683,7 +737,7 @@ func (a *Agent) commandExecutor() commandRunner {
 }
 
 func (a *Agent) postTelemetry(ctx context.Context) {
-	if a.reportPaused {
+	if a.isReportPaused() {
 		return
 	}
 	tel := a.buildTelemetry(ctx)
@@ -704,7 +758,7 @@ func (a *Agent) buildTelemetry(ctx context.Context) hub.Telemetry {
 	ok, ensureErr := a.broadcastStatus(ctx)
 	station := hub.StationTelemetry{
 		UptimeSeconds: uptime,
-		PackageETag:   a.etag,
+		PackageETag:   a.currentETag(),
 		BroadcastOK:   ok,
 		AgentVersion:  buildinfo.AgentVersion(),
 	}
@@ -811,8 +865,8 @@ func (a *Agent) screenTelemetry(ctx context.Context, screen config.Screen) hub.S
 // resolveDeviceKind: Hub config > YAML/local screen > last fetch_screens detect > omit.
 // Detection runs only on screen refresh, never on telemetry ticks.
 func (a *Agent) resolveDeviceKind(screen config.Screen) string {
-	if a.hubCfg != nil {
-		for _, hs := range a.hubCfg.Screens {
+	if hubCfg := a.currentHubConfig(); hubCfg != nil {
+		for _, hs := range hubCfg.Screens {
 			if hs.ID == screen.ScreenID && validDeviceKind(hs.DeviceKind) {
 				return hs.DeviceKind
 			}
@@ -985,7 +1039,7 @@ func (a *Agent) stopPlayback(ctx context.Context, serial string, screenID int) {
 }
 
 func (a *Agent) drain(ctx context.Context) {
-	if a.reportPaused {
+	if a.isReportPaused() {
 		return
 	}
 	for {
@@ -1010,7 +1064,7 @@ func (a *Agent) drain(ctx context.Context) {
 }
 
 func (a *Agent) pauseToken() {
-	a.reportPaused = true
+	a.setReportPaused(true)
 	a.logOnce("token", func() {
 		a.log.Error("hub token rejected")
 	})
@@ -1038,7 +1092,8 @@ func (a *Agent) playable() []int {
 		}
 		return ids
 	}
-	if a.hubCfg == nil {
+	hubCfg := a.currentHubConfig()
+	if hubCfg == nil {
 		ids := make([]int, 0, len(a.cfg.Screens))
 		for _, screen := range a.cfg.Screens {
 			ids = append(ids, screen.ScreenID)
@@ -1046,7 +1101,7 @@ func (a *Agent) playable() []int {
 		return ids
 	}
 	allow := map[int]struct{}{}
-	for _, screen := range a.hubCfg.Screens {
+	for _, screen := range hubCfg.Screens {
 		allow[screen.ID] = struct{}{}
 	}
 	var ids []int
@@ -1059,7 +1114,8 @@ func (a *Agent) playable() []int {
 }
 
 func (a *Agent) logMapping() {
-	if a.hubCfg == nil {
+	hubCfg := a.currentHubConfig()
+	if hubCfg == nil {
 		return
 	}
 	if len(a.cfg.Screens) == 0 {
@@ -1067,7 +1123,7 @@ func (a *Agent) logMapping() {
 		for _, s := range a.screens() {
 			wired[s.ScreenID] = struct{}{}
 		}
-		for _, screen := range a.hubCfg.Screens {
+		for _, screen := range hubCfg.Screens {
 			if _, ok := wired[screen.ID]; ok {
 				continue
 			}
@@ -1083,7 +1139,7 @@ func (a *Agent) logMapping() {
 		local[screen.ScreenID] = struct{}{}
 	}
 	hubIDs := map[int]struct{}{}
-	for _, screen := range a.hubCfg.Screens {
+	for _, screen := range hubCfg.Screens {
 		hubIDs[screen.ID] = struct{}{}
 		if _, ok := local[screen.ID]; !ok {
 			id := screen.ID
@@ -1103,11 +1159,12 @@ func (a *Agent) logMapping() {
 }
 
 func (a *Agent) entries() []schedule.Entry {
-	if a.pkg == nil {
+	pkg := a.currentPackage()
+	if pkg == nil {
 		return nil
 	}
 	var out []schedule.Entry
-	for _, raw := range a.pkg.Entries {
+	for _, raw := range pkg.Entries {
 		entry, err := schedule.ParseEntry(raw.StartsAt, raw.DurationSeconds, raw.ScreenIDs, raw.Media.ID, raw.Media.URL, raw.Media.MimeType, raw.Position)
 		if err != nil {
 			pos := raw.Position
@@ -1129,12 +1186,13 @@ func (a *Agent) entries() []schedule.Entry {
 // and deletes a just-downloaded file — Ready flaps missing_file↔late while
 // package.json still shows the URL (seen with media 105/108).
 func (a *Agent) mediaItems() []cache.Item {
-	if a.pkg == nil {
+	pkg := a.currentPackage()
+	if pkg == nil {
 		return nil
 	}
 	seen := map[int]cache.Item{}
 	var order []int
-	for _, raw := range a.pkg.Entries {
+	for _, raw := range pkg.Entries {
 		id, rawURL, mime := raw.Media.ID, raw.Media.URL, raw.Media.MimeType
 		if id == 0 || rawURL == "" || mime == "" {
 			continue
@@ -1180,7 +1238,10 @@ func (a *Agent) storeConfig(cfg hub.Config) error {
 		return err
 	}
 	if a.hubRaw != nil && bytes.Equal(a.hubRaw, raw) {
-		a.hubCfg = &cfg
+		copied := cfg
+		a.stateMu.Lock()
+		a.hubCfg = &copied
+		a.stateMu.Unlock()
 		a.applyTVMonitor(cfg)
 		return nil
 	}
@@ -1188,7 +1249,10 @@ func (a *Agent) storeConfig(cfg hub.Config) error {
 		return err
 	}
 	a.hubRaw = append([]byte(nil), raw...)
-	a.hubCfg = &cfg
+	copied := cfg
+	a.stateMu.Lock()
+	a.hubCfg = &copied
+	a.stateMu.Unlock()
 	a.applyTVMonitor(cfg)
 	a.log.Info("config", "station_id", cfg.StationID, "offline_cache_hours", cfg.OfflineCacheHours)
 	for _, screen := range cfg.Screens {
@@ -1211,8 +1275,10 @@ func (a *Agent) storePackage(pkg hub.Package) error {
 		return err
 	}
 	copied := pkg
+	a.stateMu.Lock()
 	a.pkg = &copied
 	a.etag = pkg.HeaderETag
+	a.stateMu.Unlock()
 	return nil
 }
 
@@ -1236,10 +1302,16 @@ func (a *Agent) loadDisk() {
 }
 
 func (a *Agent) logOnce(key string, fn func()) {
+	a.stateMu.Lock()
+	if a.logged == nil {
+		a.logged = map[string]struct{}{}
+	}
 	if _, ok := a.logged[key]; ok {
+		a.stateMu.Unlock()
 		return
 	}
 	a.logged[key] = struct{}{}
+	a.stateMu.Unlock()
 	fn()
 }
 
@@ -1255,8 +1327,8 @@ func (a *Agent) applyTVMonitor(cfg hub.Config) {
 }
 
 func (a *Agent) screenOrientation(screenID int) string {
-	if a.hubCfg != nil {
-		for _, hs := range a.hubCfg.Screens {
+	if hubCfg := a.currentHubConfig(); hubCfg != nil {
+		for _, hs := range hubCfg.Screens {
 			if hs.ID == screenID && hs.Orientation != "" {
 				return hs.Orientation
 			}
@@ -1315,8 +1387,8 @@ func (a *Agent) runHealthWatcher(ctx context.Context) {
 	a.stateMu.Lock()
 	a.healthWatcher = w
 	a.stateMu.Unlock()
-	if a.hubCfg != nil {
-		a.applyTVMonitor(*a.hubCfg)
+	if hubCfg := a.currentHubConfig(); hubCfg != nil {
+		a.applyTVMonitor(*hubCfg)
 	} else {
 		_, _, telemetry := health.TVMonitorSettings(nil)
 		a.stateMu.Lock()

@@ -2,6 +2,7 @@ package hub
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -406,5 +407,224 @@ func TestUploadArtifact(t *testing.T) {
 	}
 	if method != http.MethodPut || ct != "image/png" || length != int64(len(body)) {
 		t.Fatalf("method=%s ct=%s length=%d", method, ct, length)
+	}
+}
+
+func TestNewClientTimeoutsAndTransport(t *testing.T) {
+	if DefaultTimeout != 30*time.Second {
+		t.Fatalf("DefaultTimeout=%s want 30s", DefaultTimeout)
+	}
+	if PackageTimeout != 10*time.Minute {
+		t.Fatalf("PackageTimeout=%s want 10m", PackageTimeout)
+	}
+	if PackageHeaderTimeout != 60*time.Second {
+		t.Fatalf("PackageHeaderTimeout=%s want 60s", PackageHeaderTimeout)
+	}
+	if PackageStallTimeout != 2*time.Minute {
+		t.Fatalf("PackageStallTimeout=%s want 2m", PackageStallTimeout)
+	}
+	c := New("https://hub.example", "tok")
+	if c.HTTP == nil || c.HTTP.Timeout != DefaultTimeout {
+		t.Fatalf("HTTP timeout=%v want %s", c.HTTP, DefaultTimeout)
+	}
+	if c.PackageHTTP == nil || c.PackageHTTP == c.HTTP {
+		t.Fatal("PackageHTTP must be a separate client from HTTP")
+	}
+	if c.PackageHTTP.Timeout != PackageTimeout {
+		t.Fatalf("PackageHTTP timeout=%s want %s", c.PackageHTTP.Timeout, PackageTimeout)
+	}
+	tr, ok := c.PackageHTTP.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("PackageHTTP transport=%T want *http.Transport", c.PackageHTTP.Transport)
+	}
+	if tr.ResponseHeaderTimeout != PackageHeaderTimeout {
+		t.Fatalf("ResponseHeaderTimeout=%s want %s", tr.ResponseHeaderTimeout, PackageHeaderTimeout)
+	}
+	if !tr.DisableKeepAlives {
+		t.Fatal("PackageHTTP must disable keep-alives on flaky VPN links")
+	}
+	if tr.DisableCompression {
+		t.Fatal("PackageHTTP must keep automatic gzip compression enabled")
+	}
+}
+
+func TestFetchPackageAllowsSlowButProgressingBody(t *testing.T) {
+	const payload = `{"version":"v1","etag":"e1","entries":[{"position":1,"duration_seconds":10,"screen_ids":[7],"media":{"id":105,"url":"/clip.ts","mime_type":"video/mp2t"}}]}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/agent/v2/package":
+			w.Header().Set("ETag", `"e1"`)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			flusher, ok := w.(http.Flusher)
+			if !ok {
+				t.Error("flusher missing")
+				return
+			}
+			// Stream payload in 8 chunks over ~400ms (well past c.HTTP.Timeout=80ms,
+			// while keeping each chunk under c.PackageStall=200ms).
+			chunk := (len(payload) + 7) / 8
+			for off := 0; off < len(payload); off += chunk {
+				end := off + chunk
+				if end > len(payload) {
+					end = len(payload)
+				}
+				_, _ = io.WriteString(w, payload[off:end])
+				flusher.Flush()
+				time.Sleep(50 * time.Millisecond)
+			}
+		case "/api/agent/v1/config":
+			select {
+			case <-time.After(250 * time.Millisecond):
+				_, _ = io.WriteString(w, `{"station_id":1}`)
+			case <-r.Context().Done():
+			}
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	c := New(srv.URL, "tok")
+	c.HTTP.Timeout = 80 * time.Millisecond
+	c.PackageStall = 200 * time.Millisecond
+
+	pkg, notMod, err := c.FetchPackage(context.Background(), "")
+	if err != nil || notMod {
+		t.Fatalf("FetchPackage slow body failed: notMod=%v err=%v", notMod, err)
+	}
+	if pkg.HeaderETag != `"e1"` || len(pkg.Entries) != 1 || pkg.Entries[0].Media.ID != 105 {
+		t.Fatalf("unexpected pkg %+v", pkg)
+	}
+
+	// Short timeout on other hub calls must remain intact.
+	if _, err := c.FetchConfig(context.Background()); err == nil {
+		t.Fatal("FetchConfig must still obey short c.HTTP.Timeout")
+	}
+}
+
+func TestFetchPackageGzipAutomaticDecompression(t *testing.T) {
+	var sawAcceptEncoding string
+	const payload = `{"version":"v-gz","etag":"gz1","entries":[{"position":1,"duration_seconds":15,"screen_ids":[7],"media":{"id":108,"url":"/gz.ts","mime_type":"video/mp2t"}}]}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sawAcceptEncoding = r.Header.Get("Accept-Encoding")
+		w.Header().Set("Content-Encoding", "gzip")
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("ETag", `"gz1"`)
+		w.WriteHeader(http.StatusOK)
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			t.Error("flusher missing")
+			return
+		}
+		gz := gzip.NewWriter(w)
+		mid := len(payload) / 2
+		_, _ = io.WriteString(gz, payload[:mid])
+		_ = gz.Flush()
+		flusher.Flush()
+		time.Sleep(50 * time.Millisecond)
+		_, _ = io.WriteString(gz, payload[mid:])
+		_ = gz.Close()
+		flusher.Flush()
+	}))
+	defer srv.Close()
+
+	c := New(srv.URL, "tok")
+	c.PackageStall = 200 * time.Millisecond
+	pkg, notMod, err := c.FetchPackage(context.Background(), "")
+	if err != nil || notMod {
+		t.Fatalf("gzip FetchPackage failed: notMod=%v err=%v", notMod, err)
+	}
+	if !strings.Contains(sawAcceptEncoding, "gzip") {
+		t.Fatalf("Accept-Encoding=%q want gzip negotiation", sawAcceptEncoding)
+	}
+	if pkg.HeaderETag != `"gz1"` || pkg.Version != "v-gz" || len(pkg.Entries) != 1 || pkg.Entries[0].Media.ID != 108 {
+		t.Fatalf("unexpected pkg %+v", pkg)
+	}
+}
+
+func TestFetchPackageAbortsOnBodyStall(t *testing.T) {
+	started := make(chan struct{}, 1)
+	canceled := make(chan struct{}, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			t.Error("flusher missing")
+			return
+		}
+		_, _ = io.WriteString(w, `{"version":"v1",`)
+		flusher.Flush()
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		select {
+		case <-r.Context().Done():
+			select {
+			case canceled <- struct{}{}:
+			default:
+			}
+		case <-time.After(15 * time.Second):
+			t.Error("server request was not canceled after body stall")
+		}
+	}))
+	defer srv.Close()
+
+	c := New(srv.URL, "tok")
+	c.PackageStall = 150 * time.Millisecond
+	start := time.Now()
+	_, _, err := c.FetchPackage(context.Background(), "")
+	if err == nil {
+		t.Fatal("expected body stall error")
+	}
+	if !strings.Contains(err.Error(), "stalled") {
+		t.Fatalf("err=%v want stalled mention", err)
+	}
+	if time.Since(start) > 3*time.Second {
+		t.Fatalf("stall abort took %s, want well under PackageTimeout", time.Since(start))
+	}
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("handler never started body")
+	}
+	select {
+	case <-canceled:
+	case <-time.After(time.Second):
+		t.Fatal("server request context was not canceled")
+	}
+}
+
+func TestFetchPackageAbortsOnHeaderStall(t *testing.T) {
+	started := make(chan struct{}, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		select {
+		case <-r.Context().Done():
+		case <-time.After(15 * time.Second):
+			t.Error("server request was not canceled after header stall")
+		}
+	}))
+	defer srv.Close()
+
+	c := New(srv.URL, "tok")
+	c.PackageHTTP.Transport.(*http.Transport).ResponseHeaderTimeout = 150 * time.Millisecond
+	start := time.Now()
+	_, _, err := c.FetchPackage(context.Background(), "")
+	if err == nil {
+		t.Fatal("expected header stall error")
+	}
+	if time.Since(start) > 3*time.Second {
+		t.Fatalf("header stall took %s, want quick abort", time.Since(start))
+	}
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("handler never accepted request")
 	}
 }
