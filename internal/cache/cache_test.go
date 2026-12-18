@@ -23,13 +23,76 @@ func TestDownloadTimeoutAllowsSlowCellularTransfers(t *testing.T) {
 	if StallTimeout != 5*time.Minute {
 		t.Fatalf("StallTimeout=%s want 5m", StallTimeout)
 	}
+	if HeaderTimeout != 60*time.Second {
+		t.Fatalf("HeaderTimeout=%s want 60s", HeaderTimeout)
+	}
 	c := New(t.TempDir())
 	if c.HTTP.Timeout != DownloadTimeout {
 		t.Fatal("HTTP client timeout must match DownloadTimeout")
 	}
 	tr, ok := c.HTTP.Transport.(*http.Transport)
-	if !ok || tr.ResponseHeaderTimeout != StallTimeout {
-		t.Fatal("ResponseHeaderTimeout must match StallTimeout")
+	if !ok || tr.ResponseHeaderTimeout != HeaderTimeout {
+		t.Fatal("ResponseHeaderTimeout must match HeaderTimeout")
+	}
+	if !tr.DisableKeepAlives {
+		t.Fatal("media downloads must disable keep-alives on flaky VPN paths")
+	}
+}
+
+func TestDownloadAbortsOnHeaderStall(t *testing.T) {
+	started := make(chan struct{}, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		// Accept the connection but never send response headers.
+		select {
+		case <-r.Context().Done():
+		case <-time.After(30 * time.Second):
+			t.Error("request was not canceled after header stall")
+		}
+	}))
+	defer srv.Close()
+	dir := t.TempDir()
+	c := New(dir)
+	tr := c.HTTP.Transport.(*http.Transport)
+	tr.ResponseHeaderTimeout = 200 * time.Millisecond
+	start := time.Now()
+	err := c.Reconcile(context.Background(), srv.URL, []Item{{ID: 105, URL: "/clip.ts", Mime: "video/mp2t"}})
+	if err == nil {
+		t.Fatal("expected header stall abort")
+	}
+	if !strings.Contains(err.Error(), "media 105:") {
+		t.Fatalf("error must name media id: %v", err)
+	}
+	if time.Since(start) > 5*time.Second {
+		t.Fatalf("header abort took %s, want well under StallTimeout", time.Since(start))
+	}
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("handler never accepted request")
+	}
+	if _, statErr := os.Stat(filepath.Join(dir, "105.partial")); !os.IsNotExist(statErr) {
+		t.Fatal("partial must not exist when headers never arrived")
+	}
+	if c.Ready(105, "/clip.ts") {
+		t.Fatal("header-stalled download must not be ready")
+	}
+}
+
+func TestDownloadErrorNamesMediaID(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer srv.Close()
+	err := New(t.TempDir()).Reconcile(context.Background(), srv.URL, []Item{{ID: 108, URL: "/clip.ts", Mime: "video/mp2t"}})
+	if err == nil {
+		t.Fatal("expected status error")
+	}
+	if !strings.Contains(err.Error(), "media 108:") || !strings.Contains(err.Error(), "status 403") {
+		t.Fatalf("error %v", err)
 	}
 }
 

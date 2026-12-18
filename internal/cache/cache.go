@@ -35,6 +35,13 @@ const DownloadTimeout = 300 * time.Minute
 // links keep resetting the idle timer on every read.
 const StallTimeout = 5 * time.Minute
 
+// HeaderTimeout caps waiting for response headers on a media GET. This is
+// intentionally much shorter than StallTimeout: TTFB from MinIO should be
+// seconds, not minutes. Tying it to StallTimeout (5m) made hung connects /
+// dead keep-alives look like "cache stuck, no .partial" for a long window
+// while telemetry (#22) kept reporting a healthy 6/8 snapshot.
+const HeaderTimeout = 60 * time.Second
+
 type Cache struct {
 	Dir  string
 	HTTP *http.Client
@@ -45,7 +52,11 @@ type Cache struct {
 
 func New(dir string) *Cache {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
-	tr.ResponseHeaderTimeout = StallTimeout
+	tr.ResponseHeaderTimeout = HeaderTimeout
+	// Cellular VPN paths leave half-open keep-alives that accept Write
+	// of the request and then never deliver headers. Prefer a fresh
+	// dial per media GET over reusing a dead pooled conn.
+	tr.DisableKeepAlives = true
 	return &Cache{
 		Dir: dir,
 		HTTP: &http.Client{
@@ -143,9 +154,12 @@ func (c *Cache) ensure(ctx context.Context, base string, item Item) error {
 	}
 	resolved, err := Resolve(base, item.URL)
 	if err != nil {
-		return err
+		return fmt.Errorf("media %d: resolve: %w", item.ID, err)
 	}
-	return c.download(ctx, item, resolved)
+	if err := c.download(ctx, item, resolved); err != nil {
+		return fmt.Errorf("media %d: %w", item.ID, err)
+	}
+	return nil
 }
 
 func (c *Cache) download(ctx context.Context, item Item, resolved string) error {
@@ -167,7 +181,7 @@ func (c *Cache) download(ctx context.Context, item Item, resolved string) error 
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("download %d: status %d", item.ID, resp.StatusCode)
+		return fmt.Errorf("status %d", resp.StatusCode)
 	}
 	partial := c.sidecar(item.ID, ".partial")
 	f, err := os.OpenFile(partial, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
