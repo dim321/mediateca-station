@@ -1122,14 +1122,27 @@ func (a *Agent) entries() []schedule.Entry {
 	return out
 }
 
+// mediaItems lists every package media blob the station must keep on disk.
+// It intentionally does NOT go through schedule.ParseEntry: entries missing
+// starts_at / duration are ignored for playback but must still stay in the
+// Reconcile "want" set. Otherwise deleteMissing treats them as unreferenced
+// and deletes a just-downloaded file — Ready flaps missing_file↔late while
+// package.json still shows the URL (seen with media 105/108).
 func (a *Agent) mediaItems() []cache.Item {
+	if a.pkg == nil {
+		return nil
+	}
 	seen := map[int]cache.Item{}
 	var order []int
-	for _, entry := range a.entries() {
-		if _, ok := seen[entry.Media.ID]; !ok {
-			order = append(order, entry.Media.ID)
+	for _, raw := range a.pkg.Entries {
+		id, rawURL, mime := raw.Media.ID, raw.Media.URL, raw.Media.MimeType
+		if id == 0 || rawURL == "" || mime == "" {
+			continue
 		}
-		seen[entry.Media.ID] = cache.Item{ID: entry.Media.ID, URL: entry.Media.URL, Mime: entry.Media.MimeType}
+		if _, ok := seen[id]; !ok {
+			order = append(order, id)
+		}
+		seen[id] = cache.Item{ID: id, URL: rawURL, Mime: mime}
 	}
 	out := make([]cache.Item, 0, len(order))
 	for _, id := range order {

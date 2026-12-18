@@ -547,6 +547,91 @@ func TestPollNotModifiedSkipsReadyCache(t *testing.T) {
 	}
 }
 
+func TestMediaItemsKeepsBlobsIgnoredBySchedule(t *testing.T) {
+	dir := t.TempDir()
+	cfg := testCfg(dir)
+	a, _ := newTestAgent(t, cfg, &fakeHub{}, &fakePlayer{})
+	const rawURL = "http://10.11.0.2:9000/media/Umnye%20vesy.ts?X-Amz-Signature=abc"
+	a.pkg = &hub.Package{Entries: []hub.Entry{{
+		Position:        1,
+		StartsAt:        nil, // ignored by schedule.ParseEntry
+		DurationSeconds: 30,
+		ScreenIDs:       []int{23},
+		Media:           hub.Media{ID: 108, URL: rawURL, MimeType: "video/mp2t"},
+	}}}
+	items := a.mediaItems()
+	if len(items) != 1 || items[0].ID != 108 || items[0].URL != rawURL {
+		t.Fatalf("mediaItems=%+v want id 108 kept despite nil starts_at", items)
+	}
+	if len(a.entries()) != 0 {
+		t.Fatal("schedule entries must still ignore nil starts_at")
+	}
+}
+
+func TestReconcileDoesNotPruneMediaWithIgnoredStartsAt(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		_, _ = w.Write([]byte("ts-bytes"))
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	cfg := testCfg(dir)
+	cfg.HubBaseURL = srv.URL
+	start := time.Date(2026, 12, 18, 2, 34, 0, 0, time.UTC)
+	raw := start.UTC().Format(time.RFC3339)
+	const url105 = "/Hleb.ts"
+	const url108 = "/Umnye%20vesy.ts"
+	h := &fakeHub{pkg: hub.Package{
+		HeaderETag: `"v-flap"`,
+		Entries: []hub.Entry{
+			{Position: 1, StartsAt: &raw, DurationSeconds: 30, ScreenIDs: []int{23},
+				Media: hub.Media{ID: 95, URL: "/ok.ts", MimeType: "video/mp2t"}},
+			{Position: 2, StartsAt: &raw, DurationSeconds: 30, ScreenIDs: []int{23},
+				Media: hub.Media{ID: 105, URL: url105, MimeType: "video/mp2t"}},
+			{Position: 3, StartsAt: &raw, DurationSeconds: 30, ScreenIDs: []int{23},
+				Media: hub.Media{ID: 108, URL: url108, MimeType: "video/mp2t"}},
+		},
+	}}
+	a, _ := newTestAgent(t, cfg, h, &fakePlayer{})
+	a.poll(context.Background())
+	for _, idURL := range []struct {
+		id  int
+		url string
+	}{{95, "/ok.ts"}, {105, url105}, {108, url108}} {
+		if !a.cache.Ready(idURL.id, idURL.url) {
+			t.Fatalf("media %d not ready after download", idURL.id)
+		}
+	}
+
+	// Playlist regen drops starts_at on 105/108 — schedule ignores them, but
+	// cache must keep the blobs (old mediaItems() + deleteMissing pruned them).
+	h.pkg = hub.Package{
+		HeaderETag: `"v-flap-2"`,
+		Entries: []hub.Entry{
+			{Position: 1, StartsAt: &raw, DurationSeconds: 30, ScreenIDs: []int{23},
+				Media: hub.Media{ID: 95, URL: "/ok.ts", MimeType: "video/mp2t"}},
+			{Position: 2, StartsAt: nil, DurationSeconds: 30, ScreenIDs: []int{23},
+				Media: hub.Media{ID: 105, URL: url105, MimeType: "video/mp2t"}},
+			{Position: 3, StartsAt: nil, DurationSeconds: 0, ScreenIDs: []int{23},
+				Media: hub.Media{ID: 108, URL: url108, MimeType: "video/mp2t"}},
+		},
+	}
+	h.notMod = false
+	before := hits.Load()
+	a.poll(context.Background())
+	if !a.cache.Ready(105, url105) || !a.cache.Ready(108, url108) {
+		t.Fatal("ignored schedule rows must not deleteMissing cached media")
+	}
+	if !a.cache.Ready(95, "/ok.ts") {
+		t.Fatal("unrelated ready media lost")
+	}
+	if hits.Load() != before {
+		t.Fatalf("ready media re-fetched after starts_at drop: hits %d→%d", before, hits.Load())
+	}
+}
+
 func TestDrainDrops404AndKeepsNetworkError(t *testing.T) {
 	dir := t.TempDir()
 	h := &fakeHub{post: 404}
