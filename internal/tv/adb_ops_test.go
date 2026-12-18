@@ -5,7 +5,9 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
 )
 
 type recRunner struct {
@@ -136,10 +138,13 @@ func TestAndroidTVRejectsNonTV(t *testing.T) {
 }
 
 func TestWakeUsesKeyevent(t *testing.T) {
-	r := &recRunner{}
-	d := &Device{Serial: "192.168.33.182:5555", Runner: r, MAC: "78:53:33:4b:2c:29"}
+	r := &recRunner{out: []byte("device\n")}
+	d := &Device{Serial: "192.168.33.182:5555", Runner: r, MAC: "78:53:33:4b:2c:29", Pause: func(time.Duration) {}}
 	if err := d.Wake(context.Background()); err != nil {
 		t.Fatal(err)
+	}
+	if !r.hasSubslice("get-state") {
+		t.Fatalf("want get-state: %v", r.calls)
 	}
 	if !r.hasSubslice("keyevent", "KEYCODE_WAKEUP") {
 		t.Fatalf("%v", r.calls)
@@ -209,12 +214,18 @@ func TestRecordScreenrecordAndPull(t *testing.T) {
 }
 
 func TestWakeCallsWOLWhenStillAsleep(t *testing.T) {
-	r := &recRunner{out: []byte("mWakefulness=Asleep\n")}
+	r := &seqOutRunner{
+		outs: map[string][]byte{
+			"get-state":     []byte("device\n"),
+			"dumpsys power": []byte("mWakefulness=Asleep\n"),
+		},
+	}
 	var wolMAC string
 	d := &Device{
 		Serial: "192.168.33.182:5555",
 		Runner: r,
 		MAC:    "78:53:33:4b:2c:29",
+		Pause:  func(time.Duration) {},
 		WOL: func(mac string) error {
 			wolMAC = mac
 			return nil
@@ -527,7 +538,7 @@ func TestSetDisplayOrientationConnectError(t *testing.T) {
 
 func TestWakePropagatesRunnerError(t *testing.T) {
 	r := &recRunner{err: errors.New("adb down")}
-	d := &Device{Serial: "x:5555", Runner: r}
+	d := &Device{Serial: "x:5555", Runner: r, Pause: func(time.Duration) {}}
 	if err := d.Wake(context.Background()); err == nil {
 		t.Fatal("expected error")
 	}
@@ -535,12 +546,13 @@ func TestWakePropagatesRunnerError(t *testing.T) {
 
 func TestWakeWOLOnConnectFailure(t *testing.T) {
 	connects := 0
-	r := &recRunner{}
+	r := &recRunner{out: []byte("device\n")}
 	r.err = errors.New("connect failed")
 	d := &Device{
 		Serial: "192.168.33.182:5555",
 		Runner: &connectCountRunner{inner: r, onConnect: func() { connects++ }},
 		MAC:    "78:53:33:4b:2c:29",
+		Pause:  func(time.Duration) {},
 		WOL: func(mac string) error {
 			r.err = nil
 			return nil
@@ -551,6 +563,100 @@ func TestWakeWOLOnConnectFailure(t *testing.T) {
 	}
 	if connects < 2 {
 		t.Fatalf("connect attempts=%d want >=2", connects)
+	}
+}
+
+func TestWakeReconnectsWhenGetStateOffline(t *testing.T) {
+	r := &wakeOfflineRunner{states: []string{"offline", "offline", "device"}}
+	var pauses []time.Duration
+	d := &Device{
+		Serial: "10.0.0.8:5555",
+		Runner: r,
+		Pause:  func(d time.Duration) { pauses = append(pauses, d) },
+	}
+	if err := d.Wake(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !r.hasSubslice("disconnect", "10.0.0.8:5555") {
+		t.Fatalf("want disconnect: %v", r.calls)
+	}
+	if !r.hasSubslice("keyevent", "KEYCODE_WAKEUP") {
+		t.Fatalf("want wakeup: %v", r.calls)
+	}
+	if len(pauses) < 1 || pauses[0] != time.Second {
+		t.Fatalf("pauses %v want first 1s", pauses)
+	}
+}
+
+func TestWakeWOLAfterOfflineBackoff(t *testing.T) {
+	r := &wakeOfflineRunner{states: []string{"offline", "offline", "offline", "offline", "device"}}
+	var wol int
+	var pauses []time.Duration
+	d := &Device{
+		Serial: "10.0.0.8:5555",
+		MAC:    "aa:bb:cc:dd:ee:ff",
+		Runner: r,
+		Pause:  func(d time.Duration) { pauses = append(pauses, d) },
+		WOL: func(string) error {
+			wol++
+			return nil
+		},
+	}
+	if err := d.Wake(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if wol != 1 {
+		t.Fatalf("wol=%d want 1", wol)
+	}
+	if len(pauses) < 4 {
+		t.Fatalf("pauses %v want >=4 (1s+2s+4s+5s)", pauses)
+	}
+	if pauses[0] != time.Second || pauses[1] != 2*time.Second || pauses[2] != 4*time.Second {
+		t.Fatalf("backoff pauses %v", pauses[:3])
+	}
+	if pauses[3] != 5*time.Second {
+		t.Fatalf("wol settle %v want 5s", pauses[3])
+	}
+}
+
+func TestWakeRetriesKeyeventAfterDeviceOffline(t *testing.T) {
+	r := &wakeShellOfflineRunner{}
+	d := &Device{
+		Serial: "10.0.0.9:5555",
+		MAC:    "11:22:33:44:55:66",
+		Runner: r,
+		Pause:  func(time.Duration) {},
+		WOL:    func(string) error { return nil },
+	}
+	if err := d.Wake(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	nWake := 0
+	for _, call := range r.calls {
+		if subslice(call, []string{"keyevent", "KEYCODE_WAKEUP"}) {
+			nWake++
+		}
+	}
+	if nWake != 2 {
+		t.Fatalf("wakeup calls=%d want 2; %v", nWake, r.calls)
+	}
+	if !r.hasSubslice("disconnect", "10.0.0.9:5555") {
+		t.Fatalf("want reconnect after shell offline: %v", r.calls)
+	}
+}
+
+func TestAdbUnavailable(t *testing.T) {
+	if !adbUnavailable(errors.New("adb: exit status 1: adb: device offline")) {
+		t.Fatal("offline")
+	}
+	if !adbUnavailable(errors.New("error: device '1.2.3.4:5555' not found")) {
+		t.Fatal("not found")
+	}
+	if adbUnavailable(errors.New("connect failed")) {
+		t.Fatal("generic connect must not match")
+	}
+	if adbUnavailable(nil) {
+		t.Fatal("nil")
 	}
 }
 
@@ -568,6 +674,112 @@ func (c *connectCountRunner) Run(ctx context.Context, argv ...string) error {
 
 func (c *connectCountRunner) RunOut(ctx context.Context, argv ...string) ([]byte, error) {
 	return c.inner.RunOut(ctx, argv...)
+}
+
+// seqOutRunner returns different RunOut payloads by matching argv substrings.
+type seqOutRunner struct {
+	calls [][]string
+	outs  map[string][]byte
+	err   error
+}
+
+func (r *seqOutRunner) Run(ctx context.Context, argv ...string) error {
+	r.calls = append(r.calls, append([]string{}, argv...))
+	return r.err
+}
+
+func (r *seqOutRunner) RunOut(ctx context.Context, argv ...string) ([]byte, error) {
+	r.calls = append(r.calls, append([]string{}, argv...))
+	joined := strings.Join(argv, " ")
+	for key, out := range r.outs {
+		if strings.Contains(joined, key) {
+			return out, nil
+		}
+	}
+	return []byte("device\n"), nil
+}
+
+func (r *seqOutRunner) hasSubslice(parts ...string) bool {
+	for _, call := range r.calls {
+		if subslice(call, parts) {
+			return true
+		}
+	}
+	return false
+}
+
+// wakeOfflineRunner: connect ok; get-state walks through states then "device".
+type wakeOfflineRunner struct {
+	calls  [][]string
+	states []string
+	idx    int
+}
+
+func (r *wakeOfflineRunner) Run(ctx context.Context, argv ...string) error {
+	r.calls = append(r.calls, append([]string{}, argv...))
+	return nil
+}
+
+func (r *wakeOfflineRunner) RunOut(ctx context.Context, argv ...string) ([]byte, error) {
+	r.calls = append(r.calls, append([]string{}, argv...))
+	joined := strings.Join(argv, " ")
+	if strings.Contains(joined, "get-state") {
+		if r.idx >= len(r.states) {
+			return []byte("device\n"), nil
+		}
+		s := r.states[r.idx]
+		r.idx++
+		return []byte(s + "\n"), nil
+	}
+	if strings.Contains(joined, "dumpsys") {
+		return []byte("mWakefulness=Awake\n"), nil
+	}
+	return []byte("device\n"), nil
+}
+
+func (r *wakeOfflineRunner) hasSubslice(parts ...string) bool {
+	for _, call := range r.calls {
+		if subslice(call, parts) {
+			return true
+		}
+	}
+	return false
+}
+
+// wakeShellOfflineRunner: ready on get-state; first KEYCODE_WAKEUP fails offline, then ok.
+type wakeShellOfflineRunner struct {
+	calls     [][]string
+	wakeFails int
+}
+
+func (r *wakeShellOfflineRunner) Run(ctx context.Context, argv ...string) error {
+	cp := append([]string{}, argv...)
+	r.calls = append(r.calls, cp)
+	if subslice(cp, []string{"keyevent", "KEYCODE_WAKEUP"}) {
+		if r.wakeFails == 0 {
+			r.wakeFails++
+			return errors.New("adb: exit status 1: adb: device offline")
+		}
+	}
+	return nil
+}
+
+func (r *wakeShellOfflineRunner) RunOut(ctx context.Context, argv ...string) ([]byte, error) {
+	r.calls = append(r.calls, append([]string{}, argv...))
+	joined := strings.Join(argv, " ")
+	if strings.Contains(joined, "dumpsys") {
+		return []byte("mWakefulness=Awake\n"), nil
+	}
+	return []byte("device\n"), nil
+}
+
+func (r *wakeShellOfflineRunner) hasSubslice(parts ...string) bool {
+	for _, call := range r.calls {
+		if subslice(call, parts) {
+			return true
+		}
+	}
+	return false
 }
 
 func jsonStatus(w http.ResponseWriter) error {
