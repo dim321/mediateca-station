@@ -699,15 +699,6 @@ func (r *seqOutRunner) RunOut(ctx context.Context, argv ...string) ([]byte, erro
 	return []byte("device\n"), nil
 }
 
-func (r *seqOutRunner) hasSubslice(parts ...string) bool {
-	for _, call := range r.calls {
-		if subslice(call, parts) {
-			return true
-		}
-	}
-	return false
-}
-
 // wakeOfflineRunner: connect ok; get-state walks through states then "device".
 type wakeOfflineRunner struct {
 	calls  [][]string
