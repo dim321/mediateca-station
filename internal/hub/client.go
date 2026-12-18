@@ -9,10 +9,32 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
 var ErrUnauthorized = errors.New("unauthorized")
+
+const (
+	// DefaultTimeout caps short Hub API calls (config, telemetry, play_events,
+	// commands, command_results, artifact upload).
+	DefaultTimeout = 30 * time.Second
+
+	// PackageTimeout caps one GET /api/agent/v2/package end-to-end. A multi-MB
+	// daily package over a slow cellular VPN (~8 KiB/s) can take minutes even
+	// with gzip compression, so FetchPackage uses a separate client instead of
+	// weakening DefaultTimeout on short control-plane calls.
+	PackageTimeout = 10 * time.Minute
+
+	// PackageHeaderTimeout caps waiting for response headers on FetchPackage.
+	PackageHeaderTimeout = 60 * time.Second
+
+	// PackageStallTimeout aborts a FetchPackage body read that makes no byte
+	// progress, so a half-open TCP path fails fast instead of holding poll
+	// until PackageTimeout.
+	PackageStallTimeout = 2 * time.Minute
+)
 
 type Screen struct {
 	ID          int    `json:"id"`
@@ -171,14 +193,46 @@ type Client struct {
 	BaseURL string
 	Token   string
 	HTTP    *http.Client
+	// PackageHTTP serves FetchPackage on slow links without relaxing HTTP.
+	// Nil falls back to HTTP.
+	PackageHTTP *http.Client
+	// PackageStall is the no-progress body read abort for FetchPackage;
+	// zero means PackageStallTimeout.
+	PackageStall time.Duration
 }
 
 func New(baseURL, token string) *Client {
+	pkgTr := http.DefaultTransport.(*http.Transport).Clone()
+	pkgTr.ResponseHeaderTimeout = PackageHeaderTimeout
+	// Cellular VPN paths leave half-open keep-alives that accept Write
+	// of the request and then never deliver headers. Prefer a fresh
+	// dial per package GET over reusing a dead pooled conn.
+	pkgTr.DisableKeepAlives = true
+	// Keep automatic gzip negotiation and transparent decompression.
+	pkgTr.DisableCompression = false
 	return &Client{
 		BaseURL: strings.TrimRight(baseURL, "/"),
 		Token:   token,
-		HTTP:    &http.Client{Timeout: 30 * time.Second},
+		HTTP:    &http.Client{Timeout: DefaultTimeout},
+		PackageHTTP: &http.Client{
+			Timeout:   PackageTimeout,
+			Transport: pkgTr,
+		},
 	}
+}
+
+func (c *Client) packageHTTP() *http.Client {
+	if c.PackageHTTP != nil {
+		return c.PackageHTTP
+	}
+	return c.HTTP
+}
+
+func (c *Client) packageStallTimeout() time.Duration {
+	if c.PackageStall > 0 {
+		return c.PackageStall
+	}
+	return PackageStallTimeout
 }
 
 func (c *Client) FetchConfig(ctx context.Context) (Config, error) {
@@ -201,7 +255,10 @@ func (c *Client) FetchConfig(ctx context.Context) (Config, error) {
 }
 
 func (c *Client) FetchPackage(ctx context.Context, ifNoneMatch string) (Package, bool, error) {
-	resp, err := c.do(ctx, http.MethodGet, "/api/agent/v2/package", ifNoneMatch, nil)
+	reqCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	resp, err := c.doWith(reqCtx, c.packageHTTP(), http.MethodGet, "/api/agent/v2/package", ifNoneMatch, nil)
 	if err != nil {
 		return Package{}, false, err
 	}
@@ -215,8 +272,15 @@ func (c *Client) FetchPackage(ctx context.Context, ifNoneMatch string) (Package,
 	if resp.StatusCode != http.StatusOK {
 		return Package{}, false, fmt.Errorf("hub package: status %d", resp.StatusCode)
 	}
+
+	body, stopStall, stalled := watchStall(reqCtx, cancel, resp.Body, c.packageStallTimeout())
+	defer stopStall()
+
 	var pkg Package
-	if err := json.NewDecoder(resp.Body).Decode(&pkg); err != nil {
+	if err := json.NewDecoder(body).Decode(&pkg); err != nil {
+		if stalled() {
+			return Package{}, false, fmt.Errorf("hub package: body stalled: %w", err)
+		}
 		return Package{}, false, err
 	}
 	pkg.HeaderETag = resp.Header.Get("ETag")
@@ -343,6 +407,13 @@ func (c *Client) UploadArtifact(ctx context.Context, uploadURL string, r io.Read
 }
 
 func (c *Client) do(ctx context.Context, method, path, ifNoneMatch string, body []byte) (*http.Response, error) {
+	return c.doWith(ctx, c.HTTP, method, path, ifNoneMatch, body)
+}
+
+func (c *Client) doWith(ctx context.Context, httpClient *http.Client, method, path, ifNoneMatch string, body []byte) (*http.Response, error) {
+	if httpClient == nil {
+		httpClient = http.DefaultClient
+	}
 	var reader io.Reader
 	if body != nil {
 		reader = bytes.NewReader(body)
@@ -359,5 +430,68 @@ func (c *Client) do(ctx context.Context, method, path, ifNoneMatch string, body 
 	if ifNoneMatch != "" {
 		req.Header.Set("If-None-Match", ifNoneMatch)
 	}
-	return c.HTTP.Do(req)
+	return httpClient.Do(req)
+}
+
+type stallReader struct {
+	r    io.Reader
+	last *atomic.Int64
+}
+
+func (s *stallReader) Read(p []byte) (int, error) {
+	n, err := s.r.Read(p)
+	if n > 0 {
+		s.last.Store(time.Now().UnixNano())
+	}
+	return n, err
+}
+
+// watchStall wraps r and calls cancel if no bytes are read for idle.
+// The returned stop function waits for the watchdog goroutine to exit.
+func watchStall(ctx context.Context, cancel context.CancelFunc, r io.Reader, idle time.Duration) (io.Reader, func(), func() bool) {
+	if idle <= 0 {
+		return r, func() {}, func() bool { return false }
+	}
+	var last atomic.Int64
+	last.Store(time.Now().UnixNano())
+	var stalled atomic.Bool
+	stop := make(chan struct{})
+	done := make(chan struct{})
+
+	tickInterval := idle / 4
+	if tickInterval > time.Second {
+		tickInterval = time.Second
+	}
+	if tickInterval < 10*time.Millisecond {
+		tickInterval = 10 * time.Millisecond
+	}
+
+	go func() {
+		defer close(done)
+		t := time.NewTicker(tickInterval)
+		defer t.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				if time.Since(time.Unix(0, last.Load())) > idle {
+					stalled.Store(true)
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+
+	var once sync.Once
+	stopFn := func() {
+		once.Do(func() {
+			close(stop)
+			<-done
+		})
+	}
+	return &stallReader{r: r, last: &last}, stopFn, stalled.Load
 }
