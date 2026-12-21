@@ -73,6 +73,8 @@ type Agent struct {
 	hubRaw            []byte
 	pkg               *hub.Package
 	etag              string
+	pending           *hub.Package
+	pendingETag       string
 	onScreen          map[int]schedule.Key
 	onScreenMu        sync.RWMutex
 	lastStart         map[int]time.Time
@@ -104,9 +106,16 @@ type Agent struct {
 	setOrientationFn func(ctx context.Context, serial, orientation string) error
 
 	stateMu      sync.RWMutex
+	promoteMu    sync.RWMutex
 	doneMu       sync.Mutex
 	doneCmdOrder []string
 	doneCmdSet   map[string]struct{}
+
+	cacheMu      sync.Mutex
+	cacheRunning bool
+	cacheAgain   bool
+	cacheWG      sync.WaitGroup
+	cacheNotify  chan struct{}
 }
 
 const maxDoneCommands = 100
@@ -158,17 +167,18 @@ func newAgent(cfg config.File, h Hub, p Player, log *slog.Logger) (*Agent, error
 		return nil, err
 	}
 	a := &Agent{
-		cfg:       cfg,
-		hub:       h,
-		player:    p,
-		cache:     cache.New(media),
-		queue:     q,
-		log:       log,
-		now:       func() time.Time { return time.Now().UTC() },
-		onScreen:  map[int]schedule.Key{},
-		lastStart: map[int]time.Time{},
-		logged:    map[string]struct{}{},
-		startedAt: time.Now().UTC(),
+		cfg:         cfg,
+		hub:         h,
+		player:      p,
+		cache:       cache.New(media),
+		queue:       q,
+		log:         log,
+		now:         func() time.Time { return time.Now().UTC() },
+		onScreen:    map[int]schedule.Key{},
+		lastStart:   map[int]time.Time{},
+		logged:      map[string]struct{}{},
+		startedAt:   time.Now().UTC(),
+		cacheNotify: make(chan struct{}, 1),
 	}
 	_, _, a.telemetryInterval = health.TVMonitorSettings(nil)
 	if cfg.VoxelPath() {
@@ -304,20 +314,18 @@ func (a *Agent) loop(ctx context.Context) error {
 	schedule := time.NewTimer(time.Until(a.wake(a.now())))
 	defer schedule.Stop()
 
-	// Telemetry must not share the select with poll: reconcileCache waits
-	// on every media download (sem=2, up to DownloadTimeout), and a stuck
-	// or merely slow channel would otherwise freeze hub snapshots for the
-	// whole transfer. Own goroutine keeps posting while cache fills.
+	// Telemetry must not share the select with poll: cache downloads can
+	// last up to DownloadTimeout, and a stuck or merely slow channel would
+	// otherwise freeze hub snapshots for the whole transfer. Own goroutine
+	// keeps posting while cache fills.
 	go a.telemetryLoop(ctx)
 
-	// Reconcile a disk-loaded package on startup after telemetryLoop is
-	// running so missing media downloads start immediately even if the first
-	// FetchPackage is slow or fails, without stalling hub telemetry (#22).
-	if a.currentPackage() != nil {
-		a.reconcileCache(ctx)
-		if ctx.Err() != nil {
-			return nil
-		}
+	// Start missing-media downloads for a disk-loaded package immediately,
+	// even if the first FetchPackage is slow or fails. Downloads run off
+	// the playback loop so tick can keep starting and stopping the current
+	// playlist while files arrive (#22).
+	if a.currentPackage() != nil || a.currentPending() != nil {
+		a.kickCache(ctx)
 	}
 
 	a.poll(ctx)
@@ -328,6 +336,7 @@ func (a *Agent) loop(ctx context.Context) error {
 	for {
 		select {
 		case <-ctx.Done():
+			a.cacheWG.Wait()
 			return nil
 		case <-poll.C:
 			a.poll(ctx)
@@ -335,6 +344,10 @@ func (a *Agent) loop(ctx context.Context) error {
 			a.drain(ctx)
 			resetScheduleTimer(schedule, a.wake(a.now()))
 		case <-schedule.C:
+			a.tick(ctx)
+			a.drain(ctx)
+			resetScheduleTimer(schedule, a.wake(a.now()))
+		case <-a.cacheNotify:
 			a.tick(ctx)
 			a.drain(ctx)
 			resetScheduleTimer(schedule, a.wake(a.now()))
@@ -397,6 +410,22 @@ func (a *Agent) currentETag() string {
 	return etag
 }
 
+func (a *Agent) currentPending() *hub.Package {
+	a.stateMu.RLock()
+	pkg := a.pending
+	a.stateMu.RUnlock()
+	return pkg
+}
+
+func (a *Agent) fetchETag() string {
+	a.stateMu.RLock()
+	defer a.stateMu.RUnlock()
+	if a.pendingETag != "" {
+		return a.pendingETag
+	}
+	return a.etag
+}
+
 func (a *Agent) currentHubConfig() *hub.Config {
 	a.stateMu.RLock()
 	cfg := a.hubCfg
@@ -429,7 +458,7 @@ func (a *Agent) poll(ctx context.Context) {
 	} else {
 		cfgOK = &cfg
 	}
-	pkg, notMod, err := a.hub.FetchPackage(ctx, a.currentETag())
+	pkg, notMod, err := a.hub.FetchPackage(ctx, a.fetchETag())
 	if errors.Is(err, hub.ErrUnauthorized) {
 		a.pauseToken()
 		return
@@ -442,8 +471,8 @@ func (a *Agent) poll(ctx context.Context) {
 		// Do not starve remote commands, play-event draining, or missing
 		// cache downloads for an already loaded package when FetchPackage fails.
 		a.afterPoll(ctx)
-		if a.currentPackage() != nil {
-			a.reconcileCache(ctx)
+		if a.currentPackage() != nil || a.currentPending() != nil {
+			a.kickCache(ctx)
 		}
 		return
 	}
@@ -457,29 +486,117 @@ func (a *Agent) poll(ctx context.Context) {
 		// (timeout, 5xx, truncated .partial). Ready items no-op inside
 		// Reconcile; missing ones must be retried or the miss stays sticky
 		// across every 304 until the etag finally moves.
-		if a.currentPackage() != nil {
-			a.reconcileCache(ctx)
+		if a.currentPackage() != nil || a.currentPending() != nil {
+			a.kickCache(ctx)
 		}
 		a.afterPoll(ctx)
 		return
 	}
-	if err := a.storePackage(pkg); err != nil {
+	if err := a.acceptPackage(pkg); err != nil {
 		a.log.Error("store package", "err", err.Error())
 		a.afterPoll(ctx)
 		return
 	}
 	a.setReportPaused(false)
-	a.log.Info("poll", "result", "package")
-	a.reconcileCache(ctx)
+	a.kickCache(ctx)
 	a.afterPoll(ctx)
 }
 
-func (a *Agent) reconcileCache(ctx context.Context) {
-	if a.cache == nil || a.currentPackage() == nil {
+func (a *Agent) acceptPackage(pkg hub.Package) error {
+	if a.packageMediaReady(pkg) {
+		if err := a.promotePackage(pkg); err != nil {
+			return err
+		}
+		a.log.Info("poll", "result", "package")
+		return nil
+	}
+	if err := a.storePending(pkg); err != nil {
+		return err
+	}
+	a.log.Info("poll", "result", "package_pending")
+	return nil
+}
+
+func (a *Agent) kickCache(ctx context.Context) {
+	if a.cache == nil {
 		return
 	}
-	if err := a.cache.Reconcile(ctx, a.cfg.HubBaseURL, a.mediaItems()); err != nil {
+	a.cacheMu.Lock()
+	if a.cacheRunning {
+		a.cacheAgain = true
+		a.cacheMu.Unlock()
+		return
+	}
+	a.cacheRunning = true
+	a.cacheWG.Add(1)
+	a.cacheMu.Unlock()
+	go a.runCacheLoop(ctx)
+}
+
+func (a *Agent) runCacheLoop(ctx context.Context) {
+	defer a.cacheWG.Done()
+	for {
+		a.runCachePass(ctx)
+		a.cacheMu.Lock()
+		if !a.cacheAgain || ctx.Err() != nil {
+			a.cacheRunning = false
+			a.cacheAgain = false
+			a.cacheMu.Unlock()
+			return
+		}
+		a.cacheAgain = false
+		a.cacheMu.Unlock()
+	}
+}
+
+func (a *Agent) waitCacheIdle() {
+	a.cacheWG.Wait()
+}
+
+func (a *Agent) runCachePass(ctx context.Context) {
+	if a.cache == nil {
+		return
+	}
+	current := a.currentPackage()
+	pending := a.currentPending()
+	if current == nil && pending == nil {
+		return
+	}
+	keep := map[int]struct{}{}
+	var items []cache.Item
+	if current != nil {
+		for _, item := range mediaItemsOf(current) {
+			keep[item.ID] = struct{}{}
+			items = append(items, item)
+		}
+	}
+	if pending != nil {
+		for _, item := range mediaItemsOf(pending) {
+			keep[item.ID] = struct{}{}
+			items = append(items, item)
+		}
+	}
+	if err := a.cache.ReconcileKeep(ctx, a.cfg.HubBaseURL, uniqueItems(items), keep); err != nil {
 		a.log.Error("cache", "err", err.Error())
+	}
+	pending = a.currentPending()
+	if pending != nil && a.packageMediaReady(*pending) {
+		if err := a.promotePackage(*pending); err != nil {
+			a.log.Error("promote package", "err", err.Error())
+			return
+		}
+		a.log.Info("poll", "result", "package")
+		a.notifyCache()
+	}
+}
+
+func (a *Agent) notifyCache() {
+	if a.cacheNotify == nil {
+		return
+	}
+	select {
+	case a.cacheNotify <- struct{}{}:
+	default:
 	}
 }
 
@@ -939,6 +1056,8 @@ func screenReachable(ctx context.Context, adbSerial string) bool {
 }
 
 func (a *Agent) tick(ctx context.Context) {
+	a.promoteMu.RLock()
+	defer a.promoteMu.RUnlock()
 	now := a.now()
 	entries := a.entries()
 	a.logMapping()
@@ -1186,7 +1305,13 @@ func (a *Agent) entries() []schedule.Entry {
 // and deletes a just-downloaded file — Ready flaps missing_file↔late while
 // package.json still shows the URL (seen with media 105/108).
 func (a *Agent) mediaItems() []cache.Item {
-	pkg := a.currentPackage()
+	if pending := a.currentPending(); pending != nil {
+		return mediaItemsOf(pending)
+	}
+	return mediaItemsOf(a.currentPackage())
+}
+
+func mediaItemsOf(pkg *hub.Package) []cache.Item {
 	if pkg == nil {
 		return nil
 	}
@@ -1207,6 +1332,32 @@ func (a *Agent) mediaItems() []cache.Item {
 		out = append(out, seen[id])
 	}
 	return out
+}
+
+func uniqueItems(items []cache.Item) []cache.Item {
+	seen := map[string]struct{}{}
+	out := make([]cache.Item, 0, len(items))
+	for _, item := range items {
+		key := strconv.Itoa(item.ID) + "\x00" + item.URL
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, item)
+	}
+	return out
+}
+
+func (a *Agent) packageMediaReady(pkg hub.Package) bool {
+	if a.cache == nil {
+		return true
+	}
+	for _, item := range mediaItemsOf(&pkg) {
+		if !a.cache.Available(item.ID, item.URL) {
+			return false
+		}
+	}
+	return true
 }
 
 func (a *Agent) mediaURL(id int) string {
@@ -1282,6 +1433,58 @@ func (a *Agent) storePackage(pkg hub.Package) error {
 	return nil
 }
 
+func (a *Agent) storePending(pkg hub.Package) error {
+	raw, err := json.Marshal(pkg)
+	if err != nil {
+		return err
+	}
+	if err := fsutil.WriteAtomic(filepath.Join(a.cfg.DataDir, "package.pending.json"), raw); err != nil {
+		return err
+	}
+	if err := fsutil.WriteAtomic(filepath.Join(a.cfg.DataDir, "package.pending.etagheader"), []byte(pkg.HeaderETag)); err != nil {
+		return err
+	}
+	copied := pkg
+	a.stateMu.Lock()
+	a.pending = &copied
+	a.pendingETag = pkg.HeaderETag
+	a.stateMu.Unlock()
+	return nil
+}
+
+func (a *Agent) clearPending() {
+	_ = os.Remove(filepath.Join(a.cfg.DataDir, "package.pending.json"))
+	_ = os.Remove(filepath.Join(a.cfg.DataDir, "package.pending.etagheader"))
+	a.stateMu.Lock()
+	a.pending = nil
+	a.pendingETag = ""
+	a.stateMu.Unlock()
+}
+
+func (a *Agent) promotePackage(pkg hub.Package) error {
+	a.promoteMu.Lock()
+	defer a.promoteMu.Unlock()
+	if a.cache != nil {
+		if err := a.cache.CommitStaged(mediaItemsOf(&pkg)); err != nil {
+			return err
+		}
+	}
+	if err := a.storePackage(pkg); err != nil {
+		return err
+	}
+	a.clearPending()
+	if a.cache != nil {
+		keep := map[int]struct{}{}
+		for _, item := range mediaItemsOf(&pkg) {
+			keep[item.ID] = struct{}{}
+		}
+		if err := a.cache.Prune(keep); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (a *Agent) loadDisk() {
 	if raw, err := os.ReadFile(filepath.Join(a.cfg.DataDir, "config.json")); err == nil {
 		var cfg hub.Config
@@ -1298,6 +1501,21 @@ func (a *Agent) loadDisk() {
 	}
 	if raw, err := os.ReadFile(filepath.Join(a.cfg.DataDir, "package.etagheader")); err == nil {
 		a.etag = string(raw)
+		if a.pkg != nil {
+			a.pkg.HeaderETag = a.etag
+		}
+	}
+	if raw, err := os.ReadFile(filepath.Join(a.cfg.DataDir, "package.pending.json")); err == nil {
+		var pkg hub.Package
+		if json.Unmarshal(raw, &pkg) == nil {
+			a.pending = &pkg
+		}
+	}
+	if raw, err := os.ReadFile(filepath.Join(a.cfg.DataDir, "package.pending.etagheader")); err == nil {
+		a.pendingETag = string(raw)
+		if a.pending != nil {
+			a.pending.HeaderETag = a.pendingETag
+		}
 	}
 }
 

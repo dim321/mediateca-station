@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -207,7 +208,22 @@ func newTestAgent(t *testing.T, cfg config.File, h *fakeHub, p *fakePlayer) (*Ag
 	}
 	a.probeDeviceKind = func(context.Context, string) (string, error) { return config.DeviceKindTV, nil }
 	a.pinStaticDHCP = func(string, string) error { return nil }
+	t.Cleanup(a.waitCacheIdle)
 	return a, &buf
+}
+
+func waitCache(t *testing.T, a *Agent) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		a.waitCacheIdle()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("cache did not become idle")
+	}
 }
 
 func TestTickVoxelPathUsesAir(t *testing.T) {
@@ -536,6 +552,7 @@ func TestPollPackageErrorReconcilesExistingPackageAndRunsAfterPoll(t *testing.T)
 	}
 
 	a.poll(context.Background())
+	waitCache(t, a)
 
 	if !a.cache.Ready(105, "/clip-105.ts") {
 		t.Fatal("missing cache item must still reconcile when FetchPackage fails with a loaded package")
@@ -662,7 +679,8 @@ func TestLoopStartupReconcilesDiskPackageWithoutBlockingTelemetry(t *testing.T) 
 	cfg := testCfg(dir)
 	cfg.HubBaseURL = srv.URL
 	cfg.PollInterval = time.Hour
-	h := &fakeHub{pkgErr: errors.New("hub package timeout")}
+	hold := make(chan struct{})
+	h := &fakeHub{pkgErr: errors.New("hub package timeout"), cfgHold: hold}
 	a, _ := newTestAgent(t, cfg, h, &fakePlayer{})
 	a.telemetryInterval = 20 * time.Millisecond
 	a.reachableFn = func(context.Context, string) bool { return false }
@@ -679,6 +697,7 @@ func TestLoopStartupReconcilesDiskPackageWithoutBlockingTelemetry(t *testing.T) 
 	select {
 	case <-dlStarted:
 	case <-time.After(2 * time.Second):
+		close(hold)
 		close(dlRelease)
 		cancel()
 		<-done
@@ -690,6 +709,7 @@ func TestLoopStartupReconcilesDiskPackageWithoutBlockingTelemetry(t *testing.T) 
 	for h.telemetryPosts() < 2 {
 		select {
 		case <-deadline:
+			close(hold)
 			close(dlRelease)
 			cancel()
 			<-done
@@ -699,6 +719,7 @@ func TestLoopStartupReconcilesDiskPackageWithoutBlockingTelemetry(t *testing.T) 
 		}
 	}
 
+	close(hold)
 	close(dlRelease)
 	readyDeadline := time.After(2 * time.Second)
 	for !a.cache.Ready(108, "/clip-108.ts") {
@@ -735,14 +756,22 @@ func TestPollNotModifiedRetriesMissingCache(t *testing.T) {
 	a, _ := newTestAgent(t, cfg, h, &fakePlayer{})
 
 	a.poll(context.Background())
+	waitCache(t, a)
 	if a.cache.Ready(52, "/clip.ts") {
 		t.Fatal("first poll download should have failed")
+	}
+	if a.currentPackage() != nil {
+		t.Fatal("failed download must leave the new package pending")
 	}
 
 	h.notMod = true
 	a.poll(context.Background())
+	waitCache(t, a)
 	if !a.cache.Ready(52, "/clip.ts") {
 		t.Fatal("304 poll must retry missing media")
+	}
+	if a.currentPackage() == nil {
+		t.Fatal("package must become current after missing media is ready")
 	}
 	body, err := os.ReadFile(filepath.Join(dir, "media", "52"))
 	if err != nil || string(body) != "ts-bytes" {
@@ -768,6 +797,7 @@ func TestPollNotModifiedSkipsReadyCache(t *testing.T) {
 	h := &fakeHub{pkg: pkgAt(start, 52, []int{7})}
 	a, _ := newTestAgent(t, cfg, h, &fakePlayer{})
 	a.poll(context.Background())
+	waitCache(t, a)
 	if !a.cache.Ready(52, "/clip.ts") {
 		t.Fatal("seed download")
 	}
@@ -775,6 +805,7 @@ func TestPollNotModifiedSkipsReadyCache(t *testing.T) {
 
 	h.notMod = true
 	a.poll(context.Background())
+	waitCache(t, a)
 	if hits.Load() != before {
 		t.Fatalf("ready media re-downloaded: hits %d→%d", before, hits.Load())
 	}
@@ -829,6 +860,7 @@ func TestReconcileDoesNotPruneMediaWithIgnoredStartsAt(t *testing.T) {
 	}}
 	a, _ := newTestAgent(t, cfg, h, &fakePlayer{})
 	a.poll(context.Background())
+	waitCache(t, a)
 	for _, idURL := range []struct {
 		id  int
 		url string
@@ -854,6 +886,7 @@ func TestReconcileDoesNotPruneMediaWithIgnoredStartsAt(t *testing.T) {
 	h.notMod = false
 	before := hits.Load()
 	a.poll(context.Background())
+	waitCache(t, a)
 	if !a.cache.Ready(105, url105) || !a.cache.Ready(108, url108) {
 		t.Fatal("ignored schedule rows must not deleteMissing cached media")
 	}
@@ -1809,6 +1842,361 @@ func TestScreenOrientationDefaultsLandscape(t *testing.T) {
 	a.hubCfg = &hub.Config{Screens: []hub.Screen{{ID: 7}}}
 	if got := a.screenOrientation(7); got != "landscape" {
 		t.Fatalf("empty hub orient got %q", got)
+	}
+}
+
+func seedMedia(t *testing.T, dir string, id int, rawURL string) {
+	t.Helper()
+	media := filepath.Join(dir, "media")
+	if err := os.MkdirAll(media, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	name := filepath.Join(media, strconv.Itoa(id))
+	if err := os.WriteFile(name, []byte("ts"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(name+".url", []byte(rawURL), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(name+".mime", []byte("video/mp2t"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func writeDiskPackage(t *testing.T, dir string, pkg hub.Package) {
+	t.Helper()
+	raw, err := json.Marshal(pkg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "package.json"), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "package.etagheader"), []byte(pkg.HeaderETag), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPendingPackageWaitsUntilMediaReady(t *testing.T) {
+	release := make(chan struct{})
+	started := make(chan struct{}, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/next.ts" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		select {
+		case <-release:
+			_, _ = w.Write([]byte("next-bytes"))
+		case <-r.Context().Done():
+		}
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	start := time.Date(2026, 12, 21, 4, 0, 0, 0, time.UTC)
+	seedMedia(t, dir, 19, "/clip.ts")
+	current := pkgAt(start, 19, []int{7})
+	writeDiskPackage(t, dir, current)
+
+	nextRaw := start.UTC().Format(time.RFC3339)
+	next := hub.Package{
+		HeaderETag: `"v2"`,
+		Entries: []hub.Entry{{
+			Position:        1,
+			StartsAt:        &nextRaw,
+			DurationSeconds: 30,
+			ScreenIDs:       []int{7},
+			Media:           hub.Media{ID: 52, URL: "/next.ts", MimeType: "video/mp2t"},
+		}},
+	}
+	cfg := testCfg(dir)
+	cfg.HubBaseURL = srv.URL
+	h := &fakeHub{pkg: next}
+	p := &fakePlayer{}
+	a, _ := newTestAgent(t, cfg, h, p)
+	a.now = func() time.Time { return start }
+	a.poll(context.Background())
+
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		close(release)
+		t.Fatal("pending media download did not start")
+	}
+	if a.currentPackage() == nil || a.currentPackage().HeaderETag != `"v1"` {
+		t.Fatalf("current package changed before media ready: %+v", a.currentPackage())
+	}
+	if a.currentPending() == nil || a.currentPending().HeaderETag != `"v2"` {
+		t.Fatal("new package must stay pending until files are ready")
+	}
+	body, err := os.ReadFile(filepath.Join(dir, "package.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(body, []byte("/clip.ts")) {
+		t.Fatalf("package.json replaced too early: %s", body)
+	}
+
+	close(release)
+	waitCache(t, a)
+	if a.currentPending() != nil {
+		t.Fatal("pending package must clear after media is ready")
+	}
+	if a.currentPackage() == nil || a.currentPackage().HeaderETag != `"v2"` {
+		t.Fatalf("ready package not promoted: %+v", a.currentPackage())
+	}
+	if !a.cache.Ready(52, "/next.ts") {
+		t.Fatal("pending media not ready after download")
+	}
+}
+
+func TestPreviousPlaylistKeepsPlayingWhilePendingDownloads(t *testing.T) {
+	release := make(chan struct{})
+	started := make(chan struct{}, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		select {
+		case <-release:
+			_, _ = w.Write([]byte("next-bytes"))
+		case <-r.Context().Done():
+		}
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	start := time.Date(2026, 12, 21, 4, 0, 0, 0, time.UTC)
+	seedMedia(t, dir, 19, "/clip.ts")
+	writeDiskPackage(t, dir, pkgAt(start, 19, []int{7}))
+
+	nextRaw := start.Add(time.Minute).UTC().Format(time.RFC3339)
+	cfg := testCfg(dir)
+	cfg.HubBaseURL = srv.URL
+	h := &fakeHub{pkg: hub.Package{
+		HeaderETag: `"v2"`,
+		Entries: []hub.Entry{{
+			Position:        1,
+			StartsAt:        &nextRaw,
+			DurationSeconds: 30,
+			ScreenIDs:       []int{7},
+			Media:           hub.Media{ID: 52, URL: "/next.ts", MimeType: "video/mp2t"},
+		}},
+	}}
+	p := &fakePlayer{}
+	a, _ := newTestAgent(t, cfg, h, p)
+	a.now = func() time.Time { return start }
+	a.tick(context.Background())
+	if p.starts != 1 {
+		t.Fatalf("current playlist did not start: starts=%d", p.starts)
+	}
+
+	a.poll(context.Background())
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		close(release)
+		t.Fatal("pending download did not start")
+	}
+	a.tick(context.Background())
+	if p.starts != 1 || p.stops != 0 {
+		t.Fatalf("previous playlist interrupted: starts=%d stops=%d", p.starts, p.stops)
+	}
+	if a.currentPackage() == nil || a.currentPackage().HeaderETag != `"v1"` {
+		t.Fatal("current playlist must stay active while pending media downloads")
+	}
+	close(release)
+	waitCache(t, a)
+}
+
+func TestCurrentPlaylistFilesKeptWhilePending(t *testing.T) {
+	release := make(chan struct{})
+	started := make(chan struct{}, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		select {
+		case <-release:
+			_, _ = w.Write([]byte("next-bytes"))
+		case <-r.Context().Done():
+		}
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	start := time.Date(2026, 12, 21, 4, 0, 0, 0, time.UTC)
+	seedMedia(t, dir, 19, "/clip.ts")
+	writeDiskPackage(t, dir, pkgAt(start, 19, []int{7}))
+	nextRaw := start.UTC().Format(time.RFC3339)
+	cfg := testCfg(dir)
+	cfg.HubBaseURL = srv.URL
+	h := &fakeHub{pkg: hub.Package{
+		HeaderETag: `"v2"`,
+		Entries: []hub.Entry{{
+			Position:        1,
+			StartsAt:        &nextRaw,
+			DurationSeconds: 30,
+			ScreenIDs:       []int{7},
+			Media:           hub.Media{ID: 52, URL: "/next.ts", MimeType: "video/mp2t"},
+		}},
+	}}
+	a, _ := newTestAgent(t, cfg, h, &fakePlayer{})
+	a.poll(context.Background())
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		close(release)
+		t.Fatal("pending download did not start")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "media", "19")); err != nil {
+		close(release)
+		t.Fatal("current playlist media deleted while new package is pending")
+	}
+	close(release)
+	waitCache(t, a)
+	if _, err := os.Stat(filepath.Join(dir, "media", "19")); !os.IsNotExist(err) {
+		t.Fatal("obsolete current media must be deleted after the new package becomes current")
+	}
+	if !a.cache.Ready(52, "/next.ts") {
+		t.Fatal("new media missing after promotion")
+	}
+}
+
+func TestOfflineRestartUsesLastFullyCachedPlaylist(t *testing.T) {
+	dir := t.TempDir()
+	yesterday := time.Date(2026, 12, 20, 4, 0, 0, 0, time.UTC)
+	seedMedia(t, dir, 19, "/clip.ts")
+	pkg := pkgAt(yesterday, 19, []int{7})
+	pkg.HeaderETag = `"yesterday"`
+	writeDiskPackage(t, dir, pkg)
+
+	h := &fakeHub{
+		cfg: hub.Config{
+			StationID: 1,
+			Screens:   []hub.Screen{{ID: 7, ADBSerial: "192.168.1.21:5555"}},
+		},
+		pkgErr: errors.New("hub unreachable"),
+	}
+	p := &fakePlayer{}
+	a, _ := newTestAgent(t, testCfg(dir), h, p)
+	a.now = func() time.Time { return yesterday }
+	if a.currentPackage() == nil || a.currentPackage().HeaderETag != `"yesterday"` {
+		t.Fatalf("restart did not load last cached package: %+v", a.currentPackage())
+	}
+	a.poll(context.Background())
+	waitCache(t, a)
+	a.tick(context.Background())
+	if p.starts != 1 {
+		t.Fatalf("offline restart did not play last cached playlist: starts=%d", p.starts)
+	}
+	if a.currentPackage() == nil || a.currentPackage().HeaderETag != `"yesterday"` {
+		t.Fatal("failed fetch must keep the last fully cached playlist")
+	}
+}
+
+func TestEmptyPackageBecomesCurrent(t *testing.T) {
+	dir := t.TempDir()
+	start := time.Date(2026, 12, 21, 4, 0, 0, 0, time.UTC)
+	seedMedia(t, dir, 19, "/clip.ts")
+	writeDiskPackage(t, dir, pkgAt(start, 19, []int{7}))
+	h := &fakeHub{
+		cfg: hub.Config{
+			StationID: 1,
+			Screens:   []hub.Screen{{ID: 7, ADBSerial: "192.168.1.21:5555"}},
+		},
+		pkg: hub.Package{HeaderETag: `"empty"`, Entries: []hub.Entry{}},
+	}
+	p := &fakePlayer{}
+	a, _ := newTestAgent(t, testCfg(dir), h, p)
+	a.now = func() time.Time { return start }
+	a.pkg = ptrPkg(pkgAt(start, 19, []int{7}))
+	a.onScreen = map[int]schedule.Key{7: {ScreenID: 7, MediaID: 19, StartsAt: start.UTC().Format(time.RFC3339)}}
+	a.poll(context.Background())
+	waitCache(t, a)
+	if a.currentPackage() == nil || len(a.currentPackage().Entries) != 0 {
+		t.Fatalf("empty package must become current: %+v", a.currentPackage())
+	}
+	a.tick(context.Background())
+	if p.stops != 1 {
+		t.Fatalf("empty current package must stop screens: stops=%d", p.stops)
+	}
+}
+
+func TestPollResumesPartialDownload(t *testing.T) {
+	const full = "abcdefgh"
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := hits.Add(1)
+		if n == 1 {
+			w.Header().Set("Content-Length", "8")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(full[:4]))
+			if flusher, ok := w.(http.Flusher); ok {
+				flusher.Flush()
+			}
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				t.Error("hijack")
+				return
+			}
+			conn, _, err := hj.Hijack()
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			conn.Close()
+			return
+		}
+		if r.Header.Get("Range") != "bytes=4-" {
+			t.Errorf("resume range %q", r.Header.Get("Range"))
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Range", "bytes 4-7/8")
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write([]byte(full[4:]))
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	cfg := testCfg(dir)
+	cfg.HubBaseURL = srv.URL
+	start := time.Date(2026, 12, 21, 4, 0, 0, 0, time.UTC)
+	h := &fakeHub{pkg: pkgAt(start, 52, []int{7})}
+	a, _ := newTestAgent(t, cfg, h, &fakePlayer{})
+	a.poll(context.Background())
+	waitCache(t, a)
+	if a.cache.Ready(52, "/clip.ts") {
+		t.Fatal("partial download must not be ready")
+	}
+	if a.currentPackage() != nil {
+		t.Fatal("incomplete first package must stay pending")
+	}
+	partial, err := os.ReadFile(filepath.Join(dir, "media", "52.partial"))
+	if err != nil || string(partial) != full[:4] {
+		t.Fatalf("partial %q err %v", partial, err)
+	}
+
+	h.notMod = true
+	a.poll(context.Background())
+	waitCache(t, a)
+	body, err := os.ReadFile(filepath.Join(dir, "media", "52"))
+	if err != nil || string(body) != full {
+		t.Fatalf("resumed body %q err %v", body, err)
+	}
+	if !a.cache.Ready(52, "/clip.ts") {
+		t.Fatal("resumed file must be ready")
+	}
+	if a.currentPackage() == nil {
+		t.Fatal("package must become current after resume completes")
 	}
 }
 

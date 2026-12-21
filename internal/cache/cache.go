@@ -102,6 +102,23 @@ func (c *Cache) Ready(id int, rawURL string) bool {
 	return err == nil && info.Mode().IsRegular()
 }
 
+// StagedReady reports a completed download kept aside because the live
+// file still belongs to the current playlist (same id, different URL).
+func (c *Cache) StagedReady(id int, rawURL string) bool {
+	got, err := os.ReadFile(c.sidecar(id, ".staged.url"))
+	if err != nil || string(got) != rawURL {
+		return false
+	}
+	info, err := os.Stat(c.sidecar(id, ".staged"))
+	return err == nil && info.Mode().IsRegular()
+}
+
+// Available is true when the clip can be published for rawURL, either as
+// the live file or as a staged replacement waiting for package promotion.
+func (c *Cache) Available(id int, rawURL string) bool {
+	return c.Ready(id, rawURL) || c.StagedReady(id, rawURL)
+}
+
 func (c *Cache) Path(id int) string {
 	return c.final(id)
 }
@@ -120,14 +137,22 @@ func (c *Cache) Open(id int) (*os.File, string, error) {
 }
 
 func (c *Cache) Reconcile(ctx context.Context, base string, items []Item) error {
+	return c.ReconcileKeep(ctx, base, items, itemIDs(items))
+}
+
+// ReconcileKeep downloads items and then deletes cache files whose id is
+// not in keep. keep may be a superset of items so a pending playlist can
+// download without deleting files the still-current playlist needs.
+func (c *Cache) ReconcileKeep(ctx context.Context, base string, items []Item, keep map[int]struct{}) error {
 	if err := os.MkdirAll(c.Dir, 0o700); err != nil {
 		return err
 	}
-	want := map[int]struct{}{}
+	if keep == nil {
+		keep = itemIDs(items)
+	}
 	var wg sync.WaitGroup
 	errCh := make(chan error, len(items))
 	for _, item := range items {
-		want[item.ID] = struct{}{}
 		wg.Add(1)
 		go func(item Item) {
 			defer wg.Done()
@@ -142,14 +167,45 @@ func (c *Cache) Reconcile(ctx context.Context, base string, items []Item) error 
 	for err := range errCh {
 		errs = append(errs, err)
 	}
-	if err := c.deleteMissing(want); err != nil {
+	if err := c.deleteMissing(keep); err != nil {
 		errs = append(errs, err)
 	}
 	return errors.Join(errs...)
 }
 
+// CommitStaged publishes staged replacements into the live cache names.
+// Call only after the pending package has become current.
+func (c *Cache) CommitStaged(items []Item) error {
+	var errs []error
+	for _, item := range items {
+		if !c.StagedReady(item.ID, item.URL) {
+			continue
+		}
+		if err := os.Rename(c.sidecar(item.ID, ".staged"), c.final(item.ID)); err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		if err := os.Rename(c.sidecar(item.ID, ".staged.url"), c.sidecar(item.ID, ".url")); err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		if err := os.Rename(c.sidecar(item.ID, ".staged.mime"), c.sidecar(item.ID, ".mime")); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// Prune deletes cache files whose id is not in keep.
+func (c *Cache) Prune(keep map[int]struct{}) error {
+	if keep == nil {
+		keep = map[int]struct{}{}
+	}
+	return c.deleteMissing(keep)
+}
+
 func (c *Cache) ensure(ctx context.Context, base string, item Item) error {
-	if c.Ready(item.ID, item.URL) {
+	if c.Available(item.ID, item.URL) {
 		return nil
 	}
 	resolved, err := Resolve(base, item.URL)
@@ -169,38 +225,119 @@ func (c *Cache) download(ctx context.Context, item Item, resolved string) error 
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+	return c.downloadOnce(ctx, item, resolved, true)
+}
+
+func (c *Cache) downloadOnce(ctx context.Context, item Item, resolved string, allowRangeRetry bool) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+
+	partial := c.sidecar(item.ID, ".partial")
+	offset, err := c.resumeOffset(item)
+	if err != nil {
+		return err
+	}
+
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, resolved, nil)
 	if err != nil {
 		return err
+	}
+	if offset > 0 {
+		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
 	}
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
+
+	switch resp.StatusCode {
+	case http.StatusOK:
+		offset = 0
+	case http.StatusPartialContent:
+		start, ok := contentRangeStart(resp.Header.Get("Content-Range"))
+		if !ok || start != offset {
+			_ = os.Remove(partial)
+			_ = os.Remove(c.sidecar(item.ID, ".partial.url"))
+			return fmt.Errorf("unexpected content-range %q", resp.Header.Get("Content-Range"))
+		}
+	case http.StatusRequestedRangeNotSatisfiable:
+		_ = resp.Body.Close()
+		_ = os.Remove(partial)
+		_ = os.Remove(c.sidecar(item.ID, ".partial.url"))
+		if allowRangeRetry && offset > 0 {
+			return c.downloadOnce(ctx, item, resolved, false)
+		}
+		return fmt.Errorf("status %d", resp.StatusCode)
+	default:
 		return fmt.Errorf("status %d", resp.StatusCode)
 	}
-	partial := c.sidecar(item.ID, ".partial")
-	f, err := os.OpenFile(partial, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+
+	flags := os.O_CREATE | os.O_WRONLY
+	if offset == 0 {
+		flags |= os.O_TRUNC
+	} else {
+		flags |= os.O_APPEND
+	}
+	f, err := os.OpenFile(partial, flags, 0o600)
 	if err != nil {
 		return err
 	}
-	if _, err := copyWithStall(ctx, cancel, f, resp.Body, c.stallTimeout()); err != nil {
+	if err := os.WriteFile(c.sidecar(item.ID, ".partial.url"), []byte(item.URL), 0o600); err != nil {
 		f.Close()
-		_ = os.Remove(partial)
+		return err
+	}
+	if _, err := copyWithStall(ctx, cancel, f, resp.Body, c.stallTimeout()); err != nil {
+		_ = f.Sync()
+		f.Close()
 		return err
 	}
 	if err := f.Sync(); err != nil {
 		f.Close()
-		_ = os.Remove(partial)
 		return err
 	}
 	if err := f.Close(); err != nil {
-		_ = os.Remove(partial)
 		return err
+	}
+	return c.publishDownload(item)
+}
+
+func (c *Cache) resumeOffset(item Item) (int64, error) {
+	partial := c.sidecar(item.ID, ".partial")
+	info, err := os.Stat(partial)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return 0, nil
+		}
+		return 0, err
+	}
+	if !info.Mode().IsRegular() || info.Size() == 0 {
+		_ = os.Remove(partial)
+		return 0, nil
+	}
+	got, err := os.ReadFile(c.sidecar(item.ID, ".partial.url"))
+	if err != nil || string(got) != item.URL {
+		_ = os.Remove(partial)
+		_ = os.Remove(c.sidecar(item.ID, ".partial.url"))
+		return 0, nil
+	}
+	return info.Size(), nil
+}
+
+func (c *Cache) publishDownload(item Item) error {
+	partial := c.sidecar(item.ID, ".partial")
+	if c.mustStage(item) {
+		if err := os.Rename(partial, c.sidecar(item.ID, ".staged")); err != nil {
+			return err
+		}
+		if err := os.WriteFile(c.sidecar(item.ID, ".staged.url"), []byte(item.URL), 0o600); err != nil {
+			return err
+		}
+		if err := os.WriteFile(c.sidecar(item.ID, ".staged.mime"), []byte(item.Mime), 0o600); err != nil {
+			return err
+		}
+		_ = os.Remove(c.sidecar(item.ID, ".partial.url"))
+		return nil
 	}
 	if err := os.Rename(partial, c.final(item.ID)); err != nil {
 		return err
@@ -208,7 +345,42 @@ func (c *Cache) download(ctx context.Context, item Item, resolved string) error 
 	if err := os.WriteFile(c.sidecar(item.ID, ".url"), []byte(item.URL), 0o600); err != nil {
 		return err
 	}
-	return os.WriteFile(c.sidecar(item.ID, ".mime"), []byte(item.Mime), 0o600)
+	if err := os.WriteFile(c.sidecar(item.ID, ".mime"), []byte(item.Mime), 0o600); err != nil {
+		return err
+	}
+	_ = os.Remove(c.sidecar(item.ID, ".partial.url"))
+	return nil
+}
+
+// mustStage keeps the live file when it still belongs to another URL.
+// Playback of the current playlist reads that live file.
+func (c *Cache) mustStage(item Item) bool {
+	info, err := os.Stat(c.final(item.ID))
+	if err != nil || !info.Mode().IsRegular() {
+		return false
+	}
+	got, err := os.ReadFile(c.sidecar(item.ID, ".url"))
+	if err != nil {
+		return false
+	}
+	return string(got) != item.URL
+}
+
+func contentRangeStart(header string) (int64, bool) {
+	header = strings.TrimSpace(header)
+	if !strings.HasPrefix(header, "bytes ") {
+		return 0, false
+	}
+	rest := strings.TrimPrefix(header, "bytes ")
+	dash := strings.IndexByte(rest, '-')
+	if dash <= 0 {
+		return 0, false
+	}
+	n, err := strconv.ParseInt(rest[:dash], 10, 64)
+	if err != nil || n < 0 {
+		return 0, false
+	}
+	return n, true
 }
 
 // copyWithStall is io.Copy plus an idle abort: if src yields no bytes for
@@ -291,11 +463,24 @@ func (c *Cache) deleteMissing(want map[int]struct{}) error {
 			continue
 		}
 		seen[id] = struct{}{}
-		for _, suffix := range []string{"", ".url", ".mime", ".partial"} {
+		for _, suffix := range cacheSuffixes {
 			_ = os.Remove(filepath.Join(c.Dir, strconv.Itoa(id)+suffix))
 		}
 	}
 	return nil
+}
+
+var cacheSuffixes = []string{
+	"", ".url", ".mime", ".partial", ".partial.url",
+	".staged", ".staged.url", ".staged.mime",
+}
+
+func itemIDs(items []Item) map[int]struct{} {
+	want := map[int]struct{}{}
+	for _, item := range items {
+		want[item.ID] = struct{}{}
+	}
+	return want
 }
 
 func (c *Cache) final(id int) string {
