@@ -295,6 +295,142 @@ func TestPartialIsNotReady(t *testing.T) {
 	}
 }
 
+func TestSignatureQueryChangeDoesNotRedownload(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Write([]byte("clip-bytes"))
+	}))
+	defer srv.Close()
+	dir := t.TempDir()
+	c := New(dir)
+	yesterday := Item{
+		ID:   160,
+		URL:  srv.URL + "/media/clips/160.ts?response-content-type=video%2Fmp2t&X-Amz-Date=20261220T000000Z&X-Amz-Expires=172800&X-Amz-Signature=aaa",
+		Mime: "video/mp2t",
+	}
+	today := Item{
+		ID:   160,
+		URL:  srv.URL + "/media/clips/160.ts?response-content-type=video%2Fmp2t&X-Amz-Date=20261221T000000Z&X-Amz-Expires=172800&X-Amz-Signature=bbb",
+		Mime: "video/mp2t",
+	}
+	if err := c.Reconcile(context.Background(), srv.URL, []Item{yesterday}); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(filepath.Join(dir, "160"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Reconcile(context.Background(), srv.URL, []Item{today}); err != nil {
+		t.Fatal(err)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("hits %d, signature refresh must not download again", hits.Load())
+	}
+	after, err := os.ReadFile(filepath.Join(dir, "160"))
+	if err != nil || string(after) != string(before) {
+		t.Fatalf("cached file changed: %q err %v", after, err)
+	}
+	if !c.Ready(160, today.URL) {
+		t.Fatal("complete clip must stay ready after signature refresh")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "160.partial")); !os.IsNotExist(err) {
+		t.Fatal("signature refresh must not start a partial download")
+	}
+}
+
+func TestContentIdentityChangeDownloadsAgain(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Write([]byte(r.URL.Path))
+	}))
+	defer srv.Close()
+	dir := t.TempDir()
+	c := New(dir)
+	first := Item{
+		ID:   167,
+		URL:  srv.URL + "/media/clips/old-key.ts?X-Amz-Date=20261220T000000Z&X-Amz-Signature=aaa",
+		Mime: "video/mp2t",
+	}
+	second := Item{
+		ID:   167,
+		URL:  srv.URL + "/media/clips/new-key.ts?X-Amz-Date=20261221T000000Z&X-Amz-Signature=bbb",
+		Mime: "video/mp2t",
+	}
+	if err := c.Reconcile(context.Background(), srv.URL, []Item{first}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Reconcile(context.Background(), srv.URL, []Item{second}); err != nil {
+		t.Fatal(err)
+	}
+	if hits.Load() != 2 {
+		t.Fatalf("hits %d, content identity change must download", hits.Load())
+	}
+	body, err := os.ReadFile(filepath.Join(dir, "167"))
+	if err != nil || string(body) != "/media/clips/new-key.ts" {
+		t.Fatalf("body %q err %v", body, err)
+	}
+	if !c.Ready(167, second.URL) {
+		t.Fatal("replacement clip must be ready")
+	}
+	if c.Ready(167, first.URL) {
+		t.Fatal("old object path must not stay ready")
+	}
+}
+
+func TestLegacySignedURLSidecarStillReady(t *testing.T) {
+	dir := t.TempDir()
+	legacy := "http://10.11.0.2:9000/media/clips/160.ts?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=akid%2F20261220%2Fru-central-1%2Fs3%2Faws4_request&X-Amz-Date=20261220T000000Z&X-Amz-Expires=172800&X-Amz-SignedHeaders=host&X-Amz-Signature=yesterday"
+	today := "http://10.11.0.2:9000/media/clips/160.ts?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=akid%2F20261221%2Fru-central-1%2Fs3%2Faws4_request&X-Amz-Date=20261221T000000Z&X-Amz-Expires=172800&X-Amz-SignedHeaders=host&X-Amz-Signature=today"
+	if err := os.WriteFile(filepath.Join(dir, "160"), []byte("cached-clip"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "160.url"), []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "160.mime"), []byte("video/mp2t"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c := New(dir)
+	if !c.Ready(160, today) {
+		t.Fatal("upgrade must treat yesterday's signed sidecar as ready")
+	}
+	var hits atomic.Int32
+	c.HTTP.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		hits.Add(1)
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader("should-not-download")),
+			Header:     make(http.Header),
+			Request:    r,
+		}, nil
+	})
+	if err := c.Reconcile(context.Background(), "https://hub.example", []Item{{ID: 160, URL: today, Mime: "video/mp2t"}}); err != nil {
+		t.Fatal(err)
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("hits %d, existing cache must not re-download after upgrade", hits.Load())
+	}
+	body, err := os.ReadFile(filepath.Join(dir, "160"))
+	if err != nil || string(body) != "cached-clip" {
+		t.Fatalf("cached file overwritten: %q err %v", body, err)
+	}
+}
+
+func TestPartialSidecarIsNotReadyEvenWithCompleteName(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "160.partial"), []byte("partial"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "160.url"), []byte("http://10.11.0.2:9000/media/clips/160.ts?X-Amz-Signature=aaa"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if New(dir).Ready(160, "http://10.11.0.2:9000/media/clips/160.ts?X-Amz-Signature=bbb") {
+		t.Fatal("partial file must not be ready for air")
+	}
+}
+
 func TestChangedURLDownloadsAgain(t *testing.T) {
 	var hits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

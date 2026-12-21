@@ -95,11 +95,53 @@ func Resolve(base, raw string) (string, error) {
 
 func (c *Cache) Ready(id int, rawURL string) bool {
 	got, err := os.ReadFile(c.sidecar(id, ".url"))
-	if err != nil || string(got) != rawURL {
+	if err != nil || !sameMediaURL(string(got), rawURL) {
 		return false
 	}
 	info, err := os.Stat(c.final(id))
 	return err == nil && info.Mode().IsRegular()
+}
+
+// signatureQueryKeys are presign fields that change when the hub refreshes
+// a media URL. They are not content identity: the v2 package has no
+// checksum, size, or updated marker, so cache readiness uses media id
+// (the cache filename) plus the URL with these query keys removed.
+var signatureQueryKeys = map[string]struct{}{
+	"x-amz-algorithm":      {},
+	"x-amz-credential":     {},
+	"x-amz-date":           {},
+	"x-amz-expires":        {},
+	"x-amz-signedheaders":  {},
+	"x-amz-signature":      {},
+	"x-amz-security-token": {},
+	"x-amz-content-sha256": {},
+	"awsaccesskeyid":       {},
+	"signature":            {},
+	"expires":              {},
+	"security-token":       {},
+}
+
+func sameMediaURL(cached, want string) bool {
+	if cached == want {
+		return true
+	}
+	return mediaURLIdentity(cached) == mediaURLIdentity(want)
+}
+
+func mediaURLIdentity(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return raw
+	}
+	q := u.Query()
+	for key := range q {
+		if _, ok := signatureQueryKeys[strings.ToLower(key)]; ok {
+			q.Del(key)
+		}
+	}
+	u.RawQuery = q.Encode()
+	u.Fragment = ""
+	return u.String()
 }
 
 func (c *Cache) Path(id int) string {
