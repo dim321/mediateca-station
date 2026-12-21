@@ -130,6 +130,9 @@ func TestScreenPlayerReappliesOrientationOnOpen(t *testing.T) {
 	if !r.hasSubslice("settings", "put", "system", "accelerometer_rotation", "0") {
 		t.Fatalf("expected accelerometer lock: %v", r.calls)
 	}
+	if !r.hasSubslice("wm", "user-rotation", "lock", "1") {
+		t.Fatalf("expected wm user-rotation lock before stream: %v", r.calls)
+	}
 }
 
 func TestScreenPlayerSkipsOrientationWhenUnset(t *testing.T) {

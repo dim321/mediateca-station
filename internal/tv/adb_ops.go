@@ -187,6 +187,9 @@ func DisplayRotation(orientation string) (int, bool) {
 
 // SetDisplayOrientation locks system display rotation via ADB settings.
 // accelerometer_rotation is forced off so the TV does not fight Hub orientation.
+// After settings put, WindowManager is asked to lock the same rotation.
+// Mediabox / non-Leanback devices also pin the display to user rotation and
+// ignore app orientation requests. Unknown wm commands fall back to settings.
 func (d *Device) SetDisplayOrientation(ctx context.Context, orientation string) error {
 	rot, ok := DisplayRotation(orientation)
 	if !ok {
@@ -198,7 +201,74 @@ func (d *Device) SetDisplayOrientation(ctx context.Context, orientation string) 
 	if err := d.runner().Run(ctx, "adb", "-s", d.Serial, "shell", "settings", "put", "system", "accelerometer_rotation", "0"); err != nil {
 		return err
 	}
-	return d.runner().Run(ctx, "adb", "-s", d.Serial, "shell", "settings", "put", "system", "user_rotation", strconv.Itoa(rot))
+	if err := d.runner().Run(ctx, "adb", "-s", d.Serial, "shell", "settings", "put", "system", "user_rotation", strconv.Itoa(rot)); err != nil {
+		return err
+	}
+	return d.applyWMOrientation(ctx, rot)
+}
+
+// applyWMOrientation locks rotation through wm after settings put.
+// Unknown wm commands are ignored: settings put already ran.
+func (d *Device) applyWMOrientation(ctx context.Context, rot int) error {
+	if d.needsFixedToUserRotation(ctx) {
+		if err := d.runWMOrientation(ctx, "fixed-to-user-rotation", "enabled"); err != nil {
+			return err
+		}
+		if err := d.runWMOrientation(ctx, "set-ignore-orientation-request", "true"); err != nil {
+			return err
+		}
+	}
+	return d.runWMOrientation(ctx, "user-rotation", "lock", strconv.Itoa(rot))
+}
+
+func (d *Device) runWMOrientation(ctx context.Context, args ...string) error {
+	argv := append([]string{"adb", "-s", d.Serial, "shell", "wm"}, args...)
+	err := d.runner().Run(ctx, argv...)
+	if err == nil || wmCommandUnknown(err) {
+		return nil
+	}
+	return err
+}
+
+func wmCommandUnknown(err error) bool {
+	if err == nil {
+		return false
+	}
+	s := strings.ToLower(err.Error())
+	if strings.Contains(s, "offline") {
+		return false
+	}
+	for _, needle := range []string{
+		"unknown command",
+		"unknown option",
+		"invalid command",
+		"no shell command implementation",
+		"wm: not found",
+		"wm: inaccessible or not found",
+	} {
+		if strings.Contains(s, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+// needsFixedToUserRotation reports mediabox or a display without Leanback.
+// Leanback TVs already default to fixed-to-user-rotation.
+func (d *Device) needsFixedToUserRotation(ctx context.Context) bool {
+	kind, _ := d.DeviceKind(ctx)
+	if kind == "mediabox" {
+		return true
+	}
+	return !d.hasLeanback(ctx)
+}
+
+func (d *Device) hasLeanback(ctx context.Context) bool {
+	out, err := d.runner().RunOut(ctx, "adb", "-s", d.Serial, "shell", "pm", "list", "features")
+	if err != nil {
+		return false
+	}
+	return strings.Contains(strings.ToLower(string(out)), "android.software.leanback")
 }
 
 // AndroidTV reports whether the device is an Android TV / media box.

@@ -35,6 +35,45 @@ func (r *recRunner) RunOut(ctx context.Context, argv ...string) ([]byte, error) 
 	return []byte{0x89, 0x50, 0x4e, 0x47}, nil
 }
 
+// orientProbeRunner records calls and answers characteristics / wm probes.
+type orientProbeRunner struct {
+	calls           [][]string
+	characteristics string
+	features        string
+	wmErr           error
+}
+
+func (r *orientProbeRunner) Run(_ context.Context, argv ...string) error {
+	cp := append([]string{}, argv...)
+	r.calls = append(r.calls, cp)
+	if r.wmErr != nil && subslice(argv, []string{"wm"}) {
+		return r.wmErr
+	}
+	return nil
+}
+
+func (r *orientProbeRunner) RunOut(_ context.Context, argv ...string) ([]byte, error) {
+	cp := append([]string{}, argv...)
+	r.calls = append(r.calls, cp)
+	switch {
+	case subslice(argv, []string{"getprop", "ro.build.characteristics"}):
+		return []byte(r.characteristics), nil
+	case subslice(argv, []string{"pm", "list", "features"}):
+		return []byte(r.features), nil
+	default:
+		return nil, nil
+	}
+}
+
+func (r *orientProbeRunner) hasSubslice(parts ...string) bool {
+	for _, call := range r.calls {
+		if subslice(call, parts) {
+			return true
+		}
+	}
+	return false
+}
+
 func (r *recRunner) hasSubslice(parts ...string) bool {
 	for _, call := range r.calls {
 		if subslice(call, parts) {
@@ -482,6 +521,9 @@ func TestSetDisplayOrientationPortrait(t *testing.T) {
 	if !r.hasSubslice("settings", "put", "system", "user_rotation", "1") {
 		t.Fatalf("user_rotation %v", r.calls)
 	}
+	if !r.hasSubslice("wm", "user-rotation", "lock", "1") {
+		t.Fatalf("wm lock %v", r.calls)
+	}
 }
 
 func TestSetDisplayOrientationLandscape(t *testing.T) {
@@ -492,6 +534,93 @@ func TestSetDisplayOrientationLandscape(t *testing.T) {
 	}
 	if !r.hasSubslice("settings", "put", "system", "user_rotation", "0") {
 		t.Fatalf("%v", r.calls)
+	}
+	if !r.hasSubslice("wm", "user-rotation", "lock", "0") {
+		t.Fatalf("wm lock %v", r.calls)
+	}
+}
+
+func TestSetDisplayOrientationLeanbackTVSkipsFixedToUserRotation(t *testing.T) {
+	r := &orientProbeRunner{
+		characteristics: "tv,nosdcard\n",
+		features:        "feature:android.software.leanback\n",
+	}
+	d := &Device{Serial: "192.168.33.182:5555", Runner: r}
+	if err := d.SetDisplayOrientation(context.Background(), "portrait"); err != nil {
+		t.Fatal(err)
+	}
+	if r.hasSubslice("wm", "fixed-to-user-rotation") || r.hasSubslice("wm", "set-ignore-orientation-request") {
+		t.Fatalf("leanback TV got mediabox wm extras: %v", r.calls)
+	}
+	if !r.hasSubslice("wm", "user-rotation", "lock", "1") {
+		t.Fatalf("wm lock %v", r.calls)
+	}
+}
+
+func TestSetDisplayOrientationMediaboxPinsUserRotation(t *testing.T) {
+	r := &orientProbeRunner{
+		characteristics: "mbx,nosdcard\n",
+		features:        "feature:android.hardware.wifi\n",
+	}
+	d := &Device{Serial: "192.168.33.114:5555", Runner: r}
+	if err := d.SetDisplayOrientation(context.Background(), "portrait"); err != nil {
+		t.Fatal(err)
+	}
+	if !r.hasSubslice("wm", "fixed-to-user-rotation", "enabled") {
+		t.Fatalf("fixed-to-user-rotation %v", r.calls)
+	}
+	if !r.hasSubslice("wm", "set-ignore-orientation-request", "true") {
+		t.Fatalf("ignore-orientation %v", r.calls)
+	}
+	if !r.hasSubslice("wm", "user-rotation", "lock", "1") {
+		t.Fatalf("wm lock %v", r.calls)
+	}
+}
+
+func TestSetDisplayOrientationNoLeanbackPinsUserRotation(t *testing.T) {
+	r := &orientProbeRunner{
+		characteristics: "default\n",
+		features:        "feature:android.hardware.wifi\n",
+	}
+	d := &Device{Serial: "192.168.33.114:5555", Runner: r}
+	if err := d.SetDisplayOrientation(context.Background(), "landscape"); err != nil {
+		t.Fatal(err)
+	}
+	if !r.hasSubslice("wm", "fixed-to-user-rotation", "enabled") {
+		t.Fatalf("fixed-to-user-rotation %v", r.calls)
+	}
+	if !r.hasSubslice("wm", "set-ignore-orientation-request", "true") {
+		t.Fatalf("ignore-orientation %v", r.calls)
+	}
+	if !r.hasSubslice("wm", "user-rotation", "lock", "0") {
+		t.Fatalf("wm lock %v", r.calls)
+	}
+}
+
+func TestSetDisplayOrientationWMUnknownFallsBack(t *testing.T) {
+	r := &orientProbeRunner{
+		characteristics: "tv\n",
+		features:        "feature:android.software.leanback\n",
+		wmErr:           errors.New("adb: exit status 255: Unknown command: user-rotation"),
+	}
+	d := &Device{Serial: "192.168.33.182:5555", Runner: r}
+	if err := d.SetDisplayOrientation(context.Background(), "portrait"); err != nil {
+		t.Fatal(err)
+	}
+	if !r.hasSubslice("settings", "put", "system", "user_rotation", "1") {
+		t.Fatalf("settings fallback %v", r.calls)
+	}
+}
+
+func TestSetDisplayOrientationWMOfflineStillErrors(t *testing.T) {
+	r := &orientProbeRunner{
+		characteristics: "tv\n",
+		features:        "feature:android.software.leanback\n",
+		wmErr:           errors.New("adb: device offline"),
+	}
+	d := &Device{Serial: "192.168.33.182:5555", Runner: r}
+	if err := d.SetDisplayOrientation(context.Background(), "portrait"); err == nil {
+		t.Fatal("expected offline error")
 	}
 }
 
