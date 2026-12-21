@@ -2200,4 +2200,50 @@ func TestPollResumesPartialDownload(t *testing.T) {
 	}
 }
 
+func TestPendingPromotesWhenOnlySignatureChanges(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		_, _ = w.Write([]byte("should-not-download"))
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	start := time.Date(2026, 12, 21, 4, 0, 0, 0, time.UTC)
+	yesterday := srv.URL + "/media/clips/19.ts?X-Amz-Date=20261220T000000Z&X-Amz-Signature=aaa"
+	today := srv.URL + "/media/clips/19.ts?X-Amz-Date=20261221T000000Z&X-Amz-Signature=bbb"
+	seedMedia(t, dir, 19, yesterday)
+	current := pkgAt(start, 19, []int{7})
+	current.Entries[0].Media.URL = yesterday
+	writeDiskPackage(t, dir, current)
+
+	next := pkgAt(start, 19, []int{7})
+	next.HeaderETag = `"v2"`
+	next.Entries[0].Media.URL = today
+	cfg := testCfg(dir)
+	cfg.HubBaseURL = srv.URL
+	h := &fakeHub{
+		cfg: hub.Config{
+			StationID: 1,
+			Screens:   []hub.Screen{{ID: 7, ADBSerial: "192.168.1.21:5555"}},
+		},
+		pkg: next,
+	}
+	a, _ := newTestAgent(t, cfg, h, &fakePlayer{})
+	a.poll(context.Background())
+	waitCache(t, a)
+	if hits.Load() != 0 {
+		t.Fatalf("hits %d, signature refresh must not re-download cached clips", hits.Load())
+	}
+	if a.currentPending() != nil {
+		t.Fatal("pending playlist must promote when cached clips stay ready")
+	}
+	if a.currentPackage() == nil || a.currentPackage().HeaderETag != `"v2"` {
+		t.Fatalf("package not promoted: %+v", a.currentPackage())
+	}
+	if !a.cache.Ready(19, today) {
+		t.Fatal("cached clip must stay ready after signature refresh")
+	}
+}
+
 func ptrPkg(pkg hub.Package) *hub.Package { return &pkg }

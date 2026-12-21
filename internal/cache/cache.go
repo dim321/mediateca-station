@@ -95,18 +95,60 @@ func Resolve(base, raw string) (string, error) {
 
 func (c *Cache) Ready(id int, rawURL string) bool {
 	got, err := os.ReadFile(c.sidecar(id, ".url"))
-	if err != nil || string(got) != rawURL {
+	if err != nil || !sameMediaURL(string(got), rawURL) {
 		return false
 	}
 	info, err := os.Stat(c.final(id))
 	return err == nil && info.Mode().IsRegular()
 }
 
+// signatureQueryKeys are presign fields that change when the hub refreshes
+// a media URL. They are not content identity: the v2 package has no
+// checksum, size, or updated marker, so cache readiness uses media id
+// (the cache filename) plus the URL with these query keys removed.
+var signatureQueryKeys = map[string]struct{}{
+	"x-amz-algorithm":      {},
+	"x-amz-credential":     {},
+	"x-amz-date":           {},
+	"x-amz-expires":        {},
+	"x-amz-signedheaders":  {},
+	"x-amz-signature":      {},
+	"x-amz-security-token": {},
+	"x-amz-content-sha256": {},
+	"awsaccesskeyid":       {},
+	"signature":            {},
+	"expires":              {},
+	"security-token":       {},
+}
+
+func sameMediaURL(cached, want string) bool {
+	if cached == want {
+		return true
+	}
+	return mediaURLIdentity(cached) == mediaURLIdentity(want)
+}
+
+func mediaURLIdentity(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return raw
+	}
+	q := u.Query()
+	for key := range q {
+		if _, ok := signatureQueryKeys[strings.ToLower(key)]; ok {
+			q.Del(key)
+		}
+	}
+	u.RawQuery = q.Encode()
+	u.Fragment = ""
+	return u.String()
+}
+
 // StagedReady reports a completed download kept aside because the live
 // file still belongs to the current playlist (same id, different URL).
 func (c *Cache) StagedReady(id int, rawURL string) bool {
 	got, err := os.ReadFile(c.sidecar(id, ".staged.url"))
-	if err != nil || string(got) != rawURL {
+	if err != nil || !sameMediaURL(string(got), rawURL) {
 		return false
 	}
 	info, err := os.Stat(c.sidecar(id, ".staged"))
@@ -316,7 +358,7 @@ func (c *Cache) resumeOffset(item Item) (int64, error) {
 		return 0, nil
 	}
 	got, err := os.ReadFile(c.sidecar(item.ID, ".partial.url"))
-	if err != nil || string(got) != item.URL {
+	if err != nil || !sameMediaURL(string(got), item.URL) {
 		_ = os.Remove(partial)
 		_ = os.Remove(c.sidecar(item.ID, ".partial.url"))
 		return 0, nil
@@ -363,7 +405,7 @@ func (c *Cache) mustStage(item Item) bool {
 	if err != nil {
 		return false
 	}
-	return string(got) != item.URL
+	return !sameMediaURL(string(got), item.URL)
 }
 
 func contentRangeStart(header string) (int64, bool) {
