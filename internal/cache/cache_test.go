@@ -133,8 +133,12 @@ func TestDownloadAbortsOnBodyStall(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("handler never started body")
 	}
-	if _, statErr := os.Stat(filepath.Join(dir, "52.partial")); !os.IsNotExist(statErr) {
-		t.Fatal("partial should be removed after stall")
+	partial, statErr := os.ReadFile(filepath.Join(dir, "52.partial"))
+	if statErr != nil {
+		t.Fatal("partial must be kept after stall so the next poll can resume")
+	}
+	if string(partial) != "ab" {
+		t.Fatalf("partial %q", partial)
 	}
 	if c.Ready(52, "/clip.ts") {
 		t.Fatal("stalled download must not be ready")
@@ -170,11 +174,14 @@ func TestDownloadAllowsSlowButSteadyProgress(t *testing.T) {
 	}
 }
 
-func TestFailedDownloadRemovesPartial(t *testing.T) {
+func TestFailedDownloadKeepsPartial(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Length", "8")
 		w.WriteHeader(http.StatusOK)
-		w.Write([]byte("abcd"))
+		_, _ = w.Write([]byte("abcd"))
+		if flusher, ok := w.(http.Flusher); ok {
+			flusher.Flush()
+		}
 		hj, ok := w.(http.Hijacker)
 		if !ok {
 			t.Fatal("hijack")
@@ -192,11 +199,119 @@ func TestFailedDownloadRemovesPartial(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected truncated body error")
 	}
-	if _, statErr := os.Stat(filepath.Join(dir, "52.partial")); !os.IsNotExist(statErr) {
-		t.Fatal("partial should be removed after failed download")
+	partial, statErr := os.ReadFile(filepath.Join(dir, "52.partial"))
+	if statErr != nil {
+		t.Fatal("partial must be kept after failed download")
+	}
+	if string(partial) != "abcd" {
+		t.Fatalf("partial %q", partial)
 	}
 	if c.Ready(52, "/clip.ts") {
 		t.Fatal("failed download must not be ready")
+	}
+}
+
+func TestResumeContinuesPartialDownload(t *testing.T) {
+	const full = "abcdefgh"
+	var ranges []string
+	var mu sync.Mutex
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		ranges = append(ranges, r.Header.Get("Range"))
+		mu.Unlock()
+		if r.Header.Get("Range") == "" {
+			w.Header().Set("Content-Length", "8")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(full[:4]))
+			if flusher, ok := w.(http.Flusher); ok {
+				flusher.Flush()
+			}
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				t.Error("hijack")
+				return
+			}
+			conn, _, err := hj.Hijack()
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			conn.Close()
+			return
+		}
+		if r.Header.Get("Range") != "bytes=4-" {
+			t.Errorf("range %q", r.Header.Get("Range"))
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Range", "bytes 4-7/8")
+		w.Header().Set("Content-Length", "4")
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write([]byte(full[4:]))
+	}))
+	defer srv.Close()
+	dir := t.TempDir()
+	c := New(dir)
+	item := Item{ID: 52, URL: "/clip.ts", Mime: "video/mp2t"}
+	if err := c.Reconcile(context.Background(), srv.URL, []Item{item}); err == nil {
+		t.Fatal("expected truncated body error")
+	}
+	if c.Ready(52, item.URL) {
+		t.Fatal("partial must not be ready")
+	}
+	if err := c.Reconcile(context.Background(), srv.URL, []Item{item}); err != nil {
+		t.Fatal(err)
+	}
+	body, err := os.ReadFile(filepath.Join(dir, "52"))
+	if err != nil || string(body) != full {
+		t.Fatalf("body %q err %v", body, err)
+	}
+	if !c.Ready(52, item.URL) {
+		t.Fatal("resumed download must be ready")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "52.partial")); !os.IsNotExist(err) {
+		t.Fatal("partial remained after resume")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(ranges) != 2 || ranges[0] != "" || ranges[1] != "bytes=4-" {
+		t.Fatalf("ranges %v", ranges)
+	}
+}
+
+func TestChangedURLStagesWithoutReplacingLiveFile(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(r.URL.Path))
+	}))
+	defer srv.Close()
+	dir := t.TempDir()
+	c := New(dir)
+	first := Item{ID: 19, URL: "/a.ts", Mime: "video/mp2t"}
+	second := Item{ID: 19, URL: "/b.ts", Mime: "video/mp2t"}
+	if err := c.Reconcile(context.Background(), srv.URL, []Item{first}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.ReconcileKeep(context.Background(), srv.URL, []Item{second}, map[int]struct{}{19: {}}); err != nil {
+		t.Fatal(err)
+	}
+	if !c.Ready(19, "/a.ts") {
+		t.Fatal("live file must stay ready for the current URL")
+	}
+	if c.Ready(19, "/b.ts") {
+		t.Fatal("new URL must not replace the live file before commit")
+	}
+	if !c.StagedReady(19, "/b.ts") {
+		t.Fatal("new URL must be staged")
+	}
+	live, err := os.ReadFile(filepath.Join(dir, "19"))
+	if err != nil || string(live) != "/a.ts" {
+		t.Fatalf("live %q err %v", live, err)
+	}
+	if err := c.CommitStaged([]Item{second}); err != nil {
+		t.Fatal(err)
+	}
+	if !c.Ready(19, "/b.ts") || c.Ready(19, "/a.ts") {
+		t.Fatal("commit must publish the staged URL")
 	}
 }
 
@@ -295,6 +410,185 @@ func TestPartialIsNotReady(t *testing.T) {
 	}
 }
 
+func TestSignatureQueryChangeDoesNotRedownload(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		_, _ = w.Write([]byte("clip-bytes"))
+	}))
+	defer srv.Close()
+	dir := t.TempDir()
+	c := New(dir)
+	yesterday := Item{
+		ID:   160,
+		URL:  srv.URL + "/media/clips/160.ts?response-content-type=video%2Fmp2t&X-Amz-Date=20261220T000000Z&X-Amz-Expires=172800&X-Amz-Signature=aaa",
+		Mime: "video/mp2t",
+	}
+	today := Item{
+		ID:   160,
+		URL:  srv.URL + "/media/clips/160.ts?response-content-type=video%2Fmp2t&X-Amz-Date=20261221T000000Z&X-Amz-Expires=172800&X-Amz-Signature=bbb",
+		Mime: "video/mp2t",
+	}
+	if err := c.Reconcile(context.Background(), srv.URL, []Item{yesterday}); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(filepath.Join(dir, "160"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Reconcile(context.Background(), srv.URL, []Item{today}); err != nil {
+		t.Fatal(err)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("hits %d, signature refresh must not download again", hits.Load())
+	}
+	after, err := os.ReadFile(filepath.Join(dir, "160"))
+	if err != nil || string(after) != string(before) {
+		t.Fatalf("cached file changed: %q err %v", after, err)
+	}
+	if !c.Ready(160, today.URL) {
+		t.Fatal("complete clip must stay ready after signature refresh")
+	}
+	if c.StagedReady(160, today.URL) {
+		t.Fatal("signature refresh must not stage a replacement")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "160.partial")); !os.IsNotExist(err) {
+		t.Fatal("signature refresh must not start a partial download")
+	}
+}
+
+func TestLegacySignedURLSidecarStillReady(t *testing.T) {
+	dir := t.TempDir()
+	legacy := "http://10.11.0.2:9000/media/clips/160.ts?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=akid%2F20261220%2Fru-central-1%2Fs3%2Faws4_request&X-Amz-Date=20261220T000000Z&X-Amz-Expires=172800&X-Amz-SignedHeaders=host&X-Amz-Signature=yesterday"
+	today := "http://10.11.0.2:9000/media/clips/160.ts?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=akid%2F20261221%2Fru-central-1%2Fs3%2Faws4_request&X-Amz-Date=20261221T000000Z&X-Amz-Expires=172800&X-Amz-SignedHeaders=host&X-Amz-Signature=today"
+	if err := os.WriteFile(filepath.Join(dir, "160"), []byte("cached-clip"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "160.url"), []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "160.mime"), []byte("video/mp2t"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c := New(dir)
+	if !c.Ready(160, today) {
+		t.Fatal("upgrade must treat yesterday's signed sidecar as ready")
+	}
+}
+
+func TestResumeContinuesWhenOnlySignatureChanges(t *testing.T) {
+	const full = "abcdefgh"
+	var ranges []string
+	var mu sync.Mutex
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		ranges = append(ranges, r.Header.Get("Range"))
+		mu.Unlock()
+		if r.Header.Get("Range") == "" {
+			w.Header().Set("Content-Length", "8")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(full[:4]))
+			if flusher, ok := w.(http.Flusher); ok {
+				flusher.Flush()
+			}
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				t.Error("hijack")
+				return
+			}
+			conn, _, err := hj.Hijack()
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			conn.Close()
+			return
+		}
+		if r.Header.Get("Range") != "bytes=4-" {
+			t.Errorf("range %q", r.Header.Get("Range"))
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Range", "bytes 4-7/8")
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write([]byte(full[4:]))
+	}))
+	defer srv.Close()
+	dir := t.TempDir()
+	c := New(dir)
+	first := Item{ID: 52, URL: srv.URL + "/clip.ts?X-Amz-Signature=aaa", Mime: "video/mp2t"}
+	second := Item{ID: 52, URL: srv.URL + "/clip.ts?X-Amz-Signature=bbb", Mime: "video/mp2t"}
+	if err := c.Reconcile(context.Background(), srv.URL, []Item{first}); err == nil {
+		t.Fatal("expected truncated body error")
+	}
+	if err := c.Reconcile(context.Background(), srv.URL, []Item{second}); err != nil {
+		t.Fatal(err)
+	}
+	body, err := os.ReadFile(filepath.Join(dir, "52"))
+	if err != nil || string(body) != full {
+		t.Fatalf("body %q err %v", body, err)
+	}
+	if !c.Ready(52, second.URL) {
+		t.Fatal("resumed download must be ready")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(ranges) != 2 || ranges[0] != "" || ranges[1] != "bytes=4-" {
+		t.Fatalf("ranges %v", ranges)
+	}
+}
+
+func TestResumeStartsOverWhenObjectPathChanges(t *testing.T) {
+	var ranges []string
+	var mu sync.Mutex
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		ranges = append(ranges, r.URL.Path+" "+r.Header.Get("Range"))
+		mu.Unlock()
+		if r.URL.Path == "/old.ts" {
+			w.Header().Set("Content-Length", "8")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("abcd"))
+			if flusher, ok := w.(http.Flusher); ok {
+				flusher.Flush()
+			}
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				t.Error("hijack")
+				return
+			}
+			conn, _, err := hj.Hijack()
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			conn.Close()
+			return
+		}
+		_, _ = w.Write([]byte("new-bytes"))
+	}))
+	defer srv.Close()
+	dir := t.TempDir()
+	c := New(dir)
+	first := Item{ID: 52, URL: srv.URL + "/old.ts?X-Amz-Signature=aaa", Mime: "video/mp2t"}
+	second := Item{ID: 52, URL: srv.URL + "/new.ts?X-Amz-Signature=bbb", Mime: "video/mp2t"}
+	if err := c.Reconcile(context.Background(), srv.URL, []Item{first}); err == nil {
+		t.Fatal("expected truncated body error")
+	}
+	if err := c.Reconcile(context.Background(), srv.URL, []Item{second}); err != nil {
+		t.Fatal(err)
+	}
+	body, err := os.ReadFile(filepath.Join(dir, "52"))
+	if err != nil || string(body) != "new-bytes" {
+		t.Fatalf("body %q err %v", body, err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(ranges) != 2 || ranges[1] != "/new.ts " {
+		t.Fatalf("path change must start over without Range: %v", ranges)
+	}
+}
+
 func TestChangedURLDownloadsAgain(t *testing.T) {
 	var hits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -310,6 +604,15 @@ func TestChangedURLDownloadsAgain(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := c.Reconcile(context.Background(), srv.URL, []Item{second}); err != nil {
+		t.Fatal(err)
+	}
+	if !c.Ready(19, "/a.ts") || c.Ready(19, "/b.ts") {
+		t.Fatal("url change must keep the live file until commit")
+	}
+	if !c.StagedReady(19, "/b.ts") {
+		t.Fatal("changed URL must be fetched into staging")
+	}
+	if err := c.CommitStaged([]Item{second}); err != nil {
 		t.Fatal(err)
 	}
 	if !c.Ready(19, "/b.ts") || c.Ready(19, "/a.ts") {
