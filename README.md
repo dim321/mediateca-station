@@ -214,6 +214,8 @@ Station talks to the player over HTTP `:8989` with query parameters and `Connect
 
 Default `buffer_ms` is `1500`, matching libVLC `:network-caching=1500`. Sleep stays ADB.
 
+If `/api/health` is up, station starts playback with `start_stream` and waits until `status.playing=true`. Some TVs keep the HTTP agent alive while `MainActivity` is in the background: `start_stream` then returns `ok` and the player never opens the channel URL. After that wait fails, station raises `MainActivity` with `adb shell am start` and the channel URL, then waits again.
+
 VLC is not used on this path.
 
 ### Config

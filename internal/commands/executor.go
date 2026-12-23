@@ -32,6 +32,7 @@ type DeviceClient interface {
 	EnsureApp(ctx context.Context, agent AgentClient, apk string) error
 	InstallAPK(ctx context.Context, apk string) error
 	LaunchMain(ctx context.Context) error
+	LaunchPlayback(ctx context.Context, streamURL string, bufferMs int) error
 }
 
 type Executor struct {
@@ -93,6 +94,11 @@ func (e *Executor) Run(ctx context.Context, cmd hub.Command) (res hub.CommandRes
 		err = agent.StartStream(ctx, url, buf, orient)
 		if err == nil {
 			err = agent.WaitPlaying(ctx)
+			if err != nil && ctx.Err() == nil && dev != nil {
+				if launchErr := dev.LaunchPlayback(ctx, url, buf); launchErr == nil {
+					err = agent.WaitPlaying(ctx)
+				}
+			}
 		}
 	case "restart_stream":
 		err = agent.RestartStream(ctx)

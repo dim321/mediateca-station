@@ -3,6 +3,7 @@ package commands
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"os"
 	"sync"
@@ -101,6 +102,11 @@ func (f *fakeDev) LaunchMain(context.Context) error {
 	return nil
 }
 
+func (f *fakeDev) LaunchPlayback(context.Context, string, int) error {
+	f.launches++
+	return nil
+}
+
 func testExecutor(tv AgentClient, dev DeviceClient) *Executor {
 	return &Executor{
 		TV:     func(screenID int) AgentClient { return tv },
@@ -128,6 +134,28 @@ func TestExecutorStartStreamUsesStreamURL(t *testing.T) {
 	res := ex.Run(context.Background(), hub.Command{ID: "c1", ScreenID: 7, Type: "start_stream"})
 	if !res.OK || player.starts != 1 || player.lastURL != "http://192.168.33.1:8091/" || player.lastBuf != tv.DefaultBufferMs {
 		t.Fatalf("%+v url=%q buf=%d", res, player.lastURL, player.lastBuf)
+	}
+}
+
+type idleUntilLaunchTV struct {
+	fakeTV
+	dev *fakeDev
+}
+
+func (f *idleUntilLaunchTV) WaitPlaying(context.Context) error {
+	if f.dev != nil && f.dev.launches > 0 {
+		return nil
+	}
+	return fmt.Errorf("player did not start")
+}
+
+func TestExecutorStartStreamRaisesActivityWhenPlayerIdle(t *testing.T) {
+	dev := &fakeDev{}
+	player := &idleUntilLaunchTV{dev: dev}
+	ex := testExecutor(player, dev)
+	res := ex.Run(context.Background(), hub.Command{ID: "c1", ScreenID: 7, Type: "start_stream"})
+	if !res.OK || player.starts != 1 || dev.launches != 1 {
+		t.Fatalf("%+v starts=%d launches=%d", res, player.starts, dev.launches)
 	}
 }
 
@@ -327,6 +355,9 @@ func (d *slowDev) EnsureApp(context.Context, AgentClient, string) error {
 }
 func (d *slowDev) InstallAPK(context.Context, string) error { return nil }
 func (d *slowDev) LaunchMain(context.Context) error         { return nil }
+func (d *slowDev) LaunchPlayback(context.Context, string, int) error {
+	return nil
+}
 
 func TestExecutorPerScreenMutex(t *testing.T) {
 	dev := &slowDev{delay: 80 * time.Millisecond}
