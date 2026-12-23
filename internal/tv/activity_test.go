@@ -261,6 +261,61 @@ func TestScreenPlayerSkipsOrientationWhenUnset(t *testing.T) {
 	}
 }
 
+type launchAwareRunner struct {
+	recRunner
+	launched *atomic.Bool
+}
+
+func (r *launchAwareRunner) Run(ctx context.Context, argv ...string) error {
+	if err := r.recRunner.Run(ctx, argv...); err != nil {
+		return err
+	}
+	if r.launched != nil && r.hasSubslice("am", "start") {
+		r.launched.Store(true)
+	}
+	return nil
+}
+
+func TestScreenPlayerRaisesActivityWhenStartStreamLeavesPlayerIdle(t *testing.T) {
+	var launched atomic.Bool
+	var started atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/health":
+			_, _ = w.Write([]byte(`{"ok":true,"version":"1.1.11"}`))
+		case "/api/start_stream":
+			started.Add(1)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		case "/api/status":
+			if launched.Load() {
+				_, _ = w.Write([]byte(`{"playing":true,"url":"http://192.168.33.1:8091/","buffer_ms":1500}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"playing":false,"url":"","buffer_ms":0}`))
+		default:
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}
+	}))
+	defer srv.Close()
+	r := &launchAwareRunner{launched: &launched}
+	p := ScreenPlayer{
+		Agent: &Agent{BaseURL: srv.URL, HTTP: srv.Client()},
+		Dev:   &Device{Serial: "192.168.33.182:5555", Runner: r},
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+	if err := p.StartStream(ctx, "http://192.168.33.1:8091/", 1500); err != nil {
+		t.Fatal(err)
+	}
+	if started.Load() != 1 {
+		t.Fatalf("start hits=%d", started.Load())
+	}
+	if !r.hasSubslice("am", "start", "-n", "com.voxel.mediastream/.MainActivity", "--es", "url", "http://192.168.33.1:8091/", "--ei", "buffer_ms", "1500") {
+		t.Fatalf("expected ADB MainActivity launch: %v", r.calls)
+	}
+}
+
 func TestRecoverUsesStartStreamWhenURLEmpty(t *testing.T) {
 	var started string
 	var startHits atomic.Int32

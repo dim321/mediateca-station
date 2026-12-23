@@ -28,6 +28,8 @@ func VoxelOrientationCode(hub string) (int, bool) {
 // EnsureActivity reports whether it had to launch MainActivity.
 // A live /api/health means start_stream can raise the activity itself.
 // ADB launch is the fallback when the player agent does not answer.
+// If health stays up but playing never becomes true, ScreenPlayer raises
+// MainActivity through ADB after the start wait.
 func EnsureActivity(ctx context.Context, agent *Agent, dev *Device, streamURL string, bufferMs int) (bool, error) {
 	return ensureActivity(ctx, agent, dev, streamURL, bufferMs, activityWait, activityPoll)
 }
@@ -69,7 +71,8 @@ func activityUp(ctx context.Context, agent *Agent) (bool, error) {
 }
 
 // ScreenPlayer starts playback through the Voxel HTTP API. ADB launch is used
-// only when :8989 does not answer.
+// when :8989 does not answer, and again when start_stream returns ok but the
+// player never reaches playing=true.
 type ScreenPlayer struct {
 	Agent *Agent
 	Dev   *Device
@@ -149,6 +152,23 @@ func (p ScreenPlayer) open(ctx context.Context, streamURL string, bufferMs int, 
 	}
 	if err := p.Agent.StartStream(ctx, streamURL, bufferMs, orientation); err != nil {
 		return err
+	}
+	return p.waitPlayingOrRaise(ctx, streamURL, bufferMs)
+}
+
+// waitPlayingOrRaise waits for playing=true. Some boxes keep :8989 alive while
+// MainActivity stays in the background: start_stream then returns ok and never
+// opens the channel URL. ADB LaunchPlayback raises the activity in that case.
+func (p ScreenPlayer) waitPlayingOrRaise(ctx context.Context, streamURL string, bufferMs int) error {
+	err := p.Agent.WaitPlaying(ctx)
+	if err == nil || p.Dev == nil || ctx.Err() != nil {
+		return err
+	}
+	if launchErr := p.Dev.LaunchPlayback(ctx, streamURL, bufferMs); launchErr != nil {
+		return err
+	}
+	if p.Log != nil {
+		p.Log.Info("player activity", "url", streamURL)
 	}
 	return p.Agent.WaitPlaying(ctx)
 }
