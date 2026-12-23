@@ -81,7 +81,7 @@ FIFO (этап A): `{fifo_dir}/stream_{port}.ts`; запись из `air.Control
 
 ### 2.7. Сетевой стек Linux (ядро / iproute)
 
-- Две плоскости: встроенный RJ45 `eth0` (`192.168.33.1/24`, DHCP Android TV через dnsmasq) и USB-линк к хабу (Ethernet-адаптер или модем, DHCP с любого USB-порта). Поверх USB поднимается WireGuard в `10.20.0.0/22`.
+- Две плоскости: встроенный RJ45 `eth0` (`192.168.33.1/24`, DHCP Android TV через dnsmasq) и USB-линк к хабу (Ethernet-адаптер или модем, DHCP с любого USB-порта). Поверх USB поднимается WireGuard в `10.20.0.0/22`. Если `/etc/wireguard/wg0.conf` нет, install копирует `wg0.conf` из домашней папки `voxel`; иначе берёт другой `*.conf` из этой папки после проверки, что это конфиг WireGuard, кладёт его как `wg0.conf`, поднимает `wg0` и включает автозапуск `wg-quick@wg0`.
 
 ---
 

@@ -184,6 +184,135 @@ extract_function() {
 	' "$file"
 }
 
+voxel_home_dir() {
+	local home
+	home=$(getent passwd voxel 2>/dev/null | cut -d: -f6)
+	if [ -n "$home" ] && [ -d "$home" ]; then
+		printf '%s\n' "$home"
+		return 0
+	fi
+	if [ -d /home/voxel ]; then
+		printf '%s\n' /home/voxel
+		return 0
+	fi
+	echo "voxel home directory not found" >&2
+	return 1
+}
+
+is_wireguard_conf() {
+	local file
+	file=$1
+	[ -f "$file" ] || return 1
+	[ -s "$file" ] || return 1
+	grep -Eq '^[[:space:]]*\[Interface\][[:space:]]*(#.*)?$' "$file" || return 1
+	grep -Eq '^[[:space:]]*PrivateKey[[:space:]]*=' "$file" || return 1
+	grep -Eq '^[[:space:]]*\[Peer\][[:space:]]*(#.*)?$' "$file" || return 1
+	grep -Eq '^[[:space:]]*PublicKey[[:space:]]*=' "$file" || return 1
+}
+
+# Prints a WireGuard config from the voxel home directory.
+# Prefers wg0.conf, including a nested copy, then any other valid *.conf.
+find_voxel_wireguard_conf() {
+	local home file
+	home=$1
+	[ -d "$home" ] || return 1
+
+	if [ -f "$home/wg0.conf" ]; then
+		if is_wireguard_conf "$home/wg0.conf"; then
+			printf '%s\n' "$home/wg0.conf"
+			return 0
+		fi
+		echo "warn: $home/wg0.conf is not a WireGuard config" >&2
+	fi
+
+	while IFS= read -r file; do
+		[ -n "$file" ] || continue
+		[ "$file" = "$home/wg0.conf" ] && continue
+		if is_wireguard_conf "$file"; then
+			printf '%s\n' "$file"
+			return 0
+		fi
+	done <<EOF
+$(find "$home" \( -type d -name '.*' -prune \) -o \( -type f -name 'wg0.conf' -print \) 2>/dev/null | sort)
+EOF
+
+	while IFS= read -r file; do
+		[ -n "$file" ] || continue
+		[ "${file##*/}" = wg0.conf ] && continue
+		if is_wireguard_conf "$file"; then
+			printf '%s\n' "$file"
+			return 0
+		fi
+	done <<EOF
+$(find "$home" \( -type d -name '.*' -prune \) -o \( -type f -name '*.conf' -print \) 2>/dev/null | sort)
+EOF
+
+	return 1
+}
+
+place_wg0_conf() {
+	local dest_dir home src dest
+	dest_dir=$1
+	home=$2
+	dest=$dest_dir/wg0.conf
+	if [ -f "$dest" ]; then
+		printf '%s\n' "$dest"
+		return 0
+	fi
+	src=$(find_voxel_wireguard_conf "$home") || return 1
+	install -d -m 0700 "$dest_dir"
+	install -m 0600 "$src" "$dest"
+	chown root:root "$dest" 2>/dev/null || true
+	echo "copied WireGuard config to $dest" >&2
+	printf '%s\n' "$dest"
+}
+
+ensure_wg0_from_config() {
+	local home
+	if [ ! -f /etc/wireguard/wg0.conf ]; then
+		home=$(voxel_home_dir) || home=
+		if [ -n "$home" ]; then
+			place_wg0_conf /etc/wireguard "$home" >/dev/null || true
+		fi
+	fi
+	if [ ! -f /etc/wireguard/wg0.conf ]; then
+		echo "note: place /etc/wireguard/wg0.conf (AllowedIPs 10.20.0.0/22) so the client comes up via the USB uplink" >&2
+		return 0
+	fi
+	systemctl enable wg-quick@wg0 || echo "warn: could not enable wg-quick@wg0" >&2
+	if ip link show wg0 >/dev/null 2>&1; then
+		echo "note: wg0 is already up; leaving the tunnel in place" >&2
+	else
+		systemctl restart wg-quick@wg0 || echo "warn: wg-quick@wg0 did not start" >&2
+	fi
+	if ! systemctl is-enabled --quiet wg-quick@wg0; then
+		echo "wg-quick@wg0 is not enabled for autostart" >&2
+		return 1
+	fi
+	if ! ip link show wg0 >/dev/null 2>&1; then
+		echo "wg0 is not up" >&2
+		return 1
+	fi
+	if command -v wg >/dev/null 2>&1 && ! wg show wg0 >/dev/null 2>&1; then
+		echo "wg0 is up but is not a WireGuard interface" >&2
+		return 1
+	fi
+	echo "ok: wg0 is up with /etc/wireguard/wg0.conf; wg-quick@wg0 autostart is enabled"
+}
+
+emit_wg_conf_functions() {
+	extract_function is_wireguard_conf
+	echo
+	extract_function voxel_home_dir
+	echo
+	extract_function find_voxel_wireguard_conf
+	echo
+	extract_function place_wg0_conf
+	echo
+	extract_function ensure_wg0_from_config
+	echo
+}
+
 detect_onboard_mac_script() {
 	echo 'set -eu'
 	extract_function normalize_mac
@@ -421,8 +550,9 @@ render_network_apply_script() {
 		return 1
 		;;
 	esac
+	printf '%s\n' '#!/bin/sh'
+	emit_wg_conf_functions
 	sed -e "s/@@RENDERER@@/$renderer/g" -e "s/@@MAC@@/$mac/g" <<'EOF'
-#!/bin/sh
 set -eu
 # SSH forwards the operator locale (ru_RU.UTF-8). The image only has C.UTF-8,
 # and perl in update-initramfs / update-rc.d warns on every LC_* category.
@@ -432,6 +562,14 @@ renderer="@@RENDERER@@"
 mac="@@MAC@@"
 
 echo "==> mediateca network apply mac=$mac renderer=$renderer"
+
+# Copy wg0.conf from the voxel home directory before touching the tunnel.
+if [ ! -f /etc/wireguard/wg0.conf ]; then
+	wg_home=$(voxel_home_dir) || wg_home=
+	if [ -n "$wg_home" ]; then
+		place_wg0_conf /etc/wireguard "$wg_home" >/dev/null || true
+	fi
+fi
 
 # The install SSH session arrives through wg0. Drop a failed unit's restart
 # job before it can tear the tunnel down and cut that session.
@@ -521,16 +659,7 @@ systemctl enable dnsmasq
 systemctl restart dnsmasq
 systemctl enable --now mediateca-dnsmasq-reload.path || echo "warn: dnsmasq static reload path not enabled" >&2
 
-if [ -f /etc/wireguard/wg0.conf ]; then
-	systemctl enable wg-quick@wg0 || echo "warn: could not enable wg-quick@wg0" >&2
-	if ip link show wg0 >/dev/null 2>&1; then
-		echo "note: wg0 is already up; leaving the tunnel in place" >&2
-	else
-		systemctl restart wg-quick@wg0 || echo "warn: wg-quick@wg0 did not start" >&2
-	fi
-else
-	echo "note: place /etc/wireguard/wg0.conf (AllowedIPs 10.20.0.0/22) so the client comes up via the USB uplink" >&2
-fi
+ensure_wg0_from_config
 
 if systemctl is-enabled --quiet mediateca-station 2>/dev/null; then
 	systemctl restart mediateca-station || echo "warn: mediateca-station did not restart" >&2
@@ -657,6 +786,7 @@ EOF
 
 # Remote setup script: packages + dirs. Does not adb-install to TVs (may be offline).
 remote_setup_script() {
+	emit_wg_conf_functions
 	cat <<'EOF'
 set -eu
 export LC_ALL=C.UTF-8
@@ -721,6 +851,18 @@ if command -v wg >/dev/null 2>&1; then
 	echo "ok: wireguard"
 else
 	apt_install wireguard
+fi
+
+echo "==> wireguard config"
+if [ -f /etc/wireguard/wg0.conf ]; then
+	echo "ok: /etc/wireguard/wg0.conf"
+else
+	wg_home=$(voxel_home_dir) || wg_home=
+	if [ -n "$wg_home" ] && place_wg0_conf /etc/wireguard "$wg_home" >/dev/null; then
+		echo "ok: installed /etc/wireguard/wg0.conf from voxel home"
+	else
+		echo "note: /etc/wireguard/wg0.conf is missing and voxel home has no WireGuard config" >&2
+	fi
 fi
 getent group dnsmasq-leases >/dev/null || groupadd --system dnsmasq-leases
 if [ -f /var/lib/misc/dnsmasq.leases ]; then

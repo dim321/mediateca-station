@@ -118,8 +118,11 @@ Default for new stations. No `/home/stream/bin/broadcast` on disk.
    `192.168.33.1/24` and serves Android TV DHCP on that interface
    (`192.168.33.100`–`192.168.33.180`). A USB ethernet adapter or USB modem
    keeps DHCP on any USB port; that link is the underlay for WireGuard into
-   `10.20.0.0/22`. If `/etc/wireguard/wg0.conf` is already present, the script
-   enables `wg-quick@wg0`. It copies `deploy/voxel-debug.apk` from the repo to
+   `10.20.0.0/22`. If `/etc/wireguard/wg0.conf` is missing, the script copies
+   `wg0.conf` from the `voxel` home directory. If that file is absent, it
+   takes another `*.conf` from that home after checking it is a WireGuard
+   config, and installs it as `/etc/wireguard/wg0.conf` (mode `0600`). It then
+   enables `wg-quick@wg0` and checks that `wg0` is up. It copies `deploy/voxel-debug.apk` from the repo to
    `/home/voxel/apk/voxel-debug.apk` (mode `0644`, owned by `voxel`;
    `/home/voxel` gets `o+x` so `mediateca` can read it for `adb install`).
    If that file is already on the mini-PC, the copy is skipped. `-f` copies
