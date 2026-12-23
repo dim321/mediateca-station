@@ -16,21 +16,25 @@ import (
 )
 
 type fakeTV struct {
-	starts   int
-	restarts int
-	stops    int
-	lastURL  string
-	lastBuf  int
+	starts     int
+	restarts   int
+	stops      int
+	lastURL    string
+	lastBuf    int
+	lastOrient *int
 }
 
 func (f *fakeTV) Status(context.Context) (tv.Status, error) { return tv.Status{}, nil }
 
-func (f *fakeTV) StartStream(_ context.Context, url string, bufferMs int) error {
+func (f *fakeTV) StartStream(_ context.Context, url string, bufferMs int, orientation *int) error {
 	f.starts++
 	f.lastURL = url
 	f.lastBuf = bufferMs
+	f.lastOrient = orientation
 	return nil
 }
+
+func (f *fakeTV) WaitPlaying(context.Context) error { return nil }
 
 func (f *fakeTV) RestartStream(context.Context) error {
 	f.restarts++
@@ -119,11 +123,11 @@ func TestExecutorRestartStream(t *testing.T) {
 }
 
 func TestExecutorStartStreamUsesStreamURL(t *testing.T) {
-	tv := &fakeTV{}
-	ex := testExecutor(tv, &fakeDev{})
+	player := &fakeTV{}
+	ex := testExecutor(player, &fakeDev{})
 	res := ex.Run(context.Background(), hub.Command{ID: "c1", ScreenID: 7, Type: "start_stream"})
-	if !res.OK || tv.starts != 1 || tv.lastURL != "http://192.168.33.1:8091/" {
-		t.Fatalf("%+v url=%q", res, tv.lastURL)
+	if !res.OK || player.starts != 1 || player.lastURL != "http://192.168.33.1:8091/" || player.lastBuf != tv.DefaultBufferMs {
+		t.Fatalf("%+v url=%q buf=%d", res, player.lastURL, player.lastBuf)
 	}
 }
 

@@ -118,16 +118,19 @@ Default for new stations. No `/home/stream/bin/broadcast` on disk.
    `192.168.33.1/24` and serves Android TV DHCP on that interface
    (`192.168.33.100`–`192.168.33.180`). A USB ethernet adapter or USB modem
    keeps DHCP on any USB port; that link is the underlay for WireGuard into
-   `10.20.0.0/22`. If `/etc/wireguard/wg0.conf` is already present, the script
-   enables `wg-quick@wg0`. It copies `deploy/voxel-debug.apk` from the repo to
-   `/home/voxel/apk/voxel-debug.apk` (mode `0644`, owned by `voxel`;
+   `10.20.0.0/22`. If `/etc/wireguard/wg0.conf` is missing, the script copies
+   `wg0.conf` from the `voxel` home directory. If that file is absent, it
+   takes another `*.conf` from that home after checking it is a WireGuard
+   config, and installs it as `/etc/wireguard/wg0.conf` (mode `0600`). It then
+   enables `wg-quick@wg0` and checks that `wg0` is up. It copies `deploy/voxel-release-1.1.11.apk` from the repo to
+   `/home/voxel/apk/voxel-mediastream.apk` (mode `0644`, owned by `voxel`;
    `/home/voxel` gets `o+x` so `mediateca` can read it for `adb install`).
    If that file is already on the mini-PC, the copy is skipped. `-f` copies
    it again. The repo APK is required only when a copy runs. TVs may be offline at
    install time — the script does **not** `adb install` onto TVs.
 2. When TVs join eth0 and Hub sends `fetch_screens`, station reports leases
    and installs the Voxel APK on each discovered TV if `com.voxel.mediastream`
-   is not present yet.
+   is missing or `/api/health` is not version `1.1.11`.
 3. Write production YAML with `stream_backend: builtin` and **without**
    `broadcast_bin`.
 
@@ -141,7 +144,9 @@ data_dir: "/var/lib/mediateca-station"
 broadcast_bind: "192.168.33.1"
 stream_backend: "builtin"
 fifo_dir: "/var/lib/mediateca-station/fifo"
-voxel_apk: "/home/voxel/apk/voxel-debug.apk"
+voxel_apk: "/home/voxel/apk/voxel-mediastream.apk"
+stream_buffer_ms: 1500
+air_buffer_ms: 1500
 chunk_size: 18800
 feeder_pace: "realtime"
 
@@ -187,9 +192,27 @@ station drives playback.
 
 On each Android TV:
 
-1. Install the Voxel player APK (same build as `voxel_apk` on the mini-PC).
+1. Install the Voxel player APK 1.1.11 (same build as `voxel_apk` on the mini-PC).
 2. Enable network ADB. Note the serial as `host:5555`.
-3. Confirm the APK agent answers on port `8989` on the TV LAN address.
+3. Confirm `curl -s http://<tv-ip>:8989/api/health` returns `"version":"1.1.11"`.
+
+Station talks to the player over HTTP `:8989` with query parameters and `Connection: close`:
+
+| Endpoint | When station calls it |
+| --- | --- |
+| `GET /api/health` | ensure_app, recover, version check `1.1.11` |
+| `GET /api/status` | telemetry, wait after start, health |
+| `POST /api/start_stream` | air start, Hub `start_stream`, recover |
+| `POST /api/restart_stream` | Hub `restart_stream`, recover after reconnect grace |
+| `POST /api/stop` | air stop, Hub `stop` |
+| `POST /api/restart` | recover when `restart_stream` did not restore playback |
+| `POST /api/set_orientation` | Hub `screens[].orientation` (`landscape` → `0`, `portrait` → `1`) |
+| `GET /api/get_orientation` | check after set |
+| `GET /api/get_volume` | reserved; air path does not change volume |
+| `POST /api/set_volume` | not called from air |
+| `/api/sleep` | not called; Hub `sleep` stays `adb shell input keyevent 26` |
+
+Default `buffer_ms` is `1500`, matching libVLC `:network-caching=1500`. Sleep stays ADB.
 
 VLC is not used on this path.
 
@@ -199,8 +222,9 @@ Required YAML keys: `broadcast_bind`, `fifo_dir`, `voxel_apk`, and either
 `stream_backend: builtin` or a legacy `broadcast_bin` /
 `stream_backend: voxel_bin`.
 Each screen needs `screen_id`, `adb_serial` (`host:port`), and a unique
-`stream_port`. Optional: `chunk_size`, `feeder_pace`, per-screen `mac` (M2
-power/wake).
+`stream_port`. Optional: `chunk_size`, `feeder_pace`, `stream_buffer_ms`,
+`air_buffer_ms` (defaults `1500`, allowed `500`–`1500`), per-screen `mac`
+(M2 power/wake).
 
 Ensure `fifo_dir` is writable by `mediateca`, and TVs can reach
 `broadcast_bind` on each `stream_port`.
@@ -213,7 +237,7 @@ Existing sites may keep:
 broadcast_bind: "192.168.33.1"
 broadcast_bin: "/home/stream/bin/broadcast"
 fifo_dir: "/tmp"
-voxel_apk: "/home/stream/apk/voxel-debug.apk"
+voxel_apk: "/home/stream/apk/voxel-mediastream.apk"
 ```
 
 Or set `stream_backend: voxel_bin` with `broadcast_bin` set. Prefer migrating
@@ -277,7 +301,7 @@ in the spec; station maps types as follows:
 
 | type | params | station action |
 | --- | --- | --- |
-| `start_stream` | optional `url`, `buffer_ms` | Voxel agent start (default URL = channel URL) |
+| `start_stream` | optional `url`, `buffer_ms`, `orientation` | Voxel agent start (default URL = channel URL, `buffer_ms=1500`) |
 | `restart_stream` | — | agent restart |
 | `stop` | — | agent stop |
 | `wake` | — | adb wakeup; WOL if still asleep |
@@ -311,7 +335,8 @@ client only when `adb connect <ip>:5555` works and
 and reused for telemetry (Hub config > YAML > this detect; never re-probed
 on each telemetry tick). A router or any other host on the television LAN is
 left out of `command_results`. For each Android TV it installs `voxel_apk`
-if `com.voxel.mediastream` is missing (`pm path`).
+if `com.voxel.mediastream` is missing (`pm path`) or `/api/health` is not
+version `1.1.11` (`adb install -r`).
 ADB/install failures are logged and do not fail the discovery result.
 Each Android TV is pinned in `/etc/dnsmasq.static` as `mac,ip`
 when that address is not already reserved. dnsmasq reads the file with

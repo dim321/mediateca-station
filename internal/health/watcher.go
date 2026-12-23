@@ -13,6 +13,7 @@ const (
 	DefaultTelemetryInterval = 60 * time.Second
 	minHealthInterval        = 5 * time.Second
 	defaultInterval          = DefaultHealthInterval
+	reconnectGrace           = 5 * time.Second
 )
 
 // TVMonitorSettings resolves health, auto-restart, and telemetry intervals from Hub tv_monitor.
@@ -38,6 +39,7 @@ func TVMonitorSettings(tm *hub.TVMonitor) (healthInterval time.Duration, autoRes
 
 type TvStatus struct {
 	Playing bool
+	URL     string
 }
 
 type ScreenClient interface {
@@ -53,13 +55,22 @@ type Watcher struct {
 	Client          func(screenID int) ScreenClient
 	// ScreenIDs, when set, is called on each tick to resolve which screens to watch.
 	ScreenIDs func() []int
+	Now       func() time.Time
 
-	mu       sync.Mutex
-	reconfig chan struct{}
+	mu              sync.Mutex
+	reconfig        chan struct{}
+	notPlayingSince map[int]time.Time
 }
 
 func NewWatcher() *Watcher {
-	return &Watcher{reconfig: make(chan struct{}, 1)}
+	return &Watcher{reconfig: make(chan struct{}, 1), notPlayingSince: map[int]time.Time{}}
+}
+
+func (w *Watcher) now() time.Time {
+	if w.Now != nil {
+		return w.Now()
+	}
+	return time.Now()
 }
 
 func (w *Watcher) ApplyTVMonitor(tm *hub.TVMonitor) {
@@ -115,6 +126,9 @@ func (w *Watcher) tick(ctx context.Context, screenIDs []int) {
 	w.mu.Lock()
 	auto := w.AutoRestart
 	screenIDsFn := w.ScreenIDs
+	if w.notPlayingSince == nil {
+		w.notPlayingSince = map[int]time.Time{}
+	}
 	w.mu.Unlock()
 	if !auto {
 		return
@@ -134,8 +148,29 @@ func (w *Watcher) tick(ctx context.Context, screenIDs []int) {
 			continue
 		}
 		st, err := client.Status(ctx)
-		if err != nil || st.Playing {
+		if err != nil {
+			_ = client.RestartStream(ctx)
 			continue
+		}
+		if st.Playing {
+			w.mu.Lock()
+			delete(w.notPlayingSince, screenID)
+			w.mu.Unlock()
+			continue
+		}
+		if st.URL != "" {
+			now := w.now()
+			w.mu.Lock()
+			since, ok := w.notPlayingSince[screenID]
+			if !ok {
+				w.notPlayingSince[screenID] = now
+				w.mu.Unlock()
+				continue
+			}
+			w.mu.Unlock()
+			if now.Sub(since) < reconnectGrace {
+				continue
+			}
 		}
 		_ = client.RestartStream(ctx)
 	}

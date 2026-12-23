@@ -24,22 +24,24 @@ type Screen struct {
 }
 
 type File struct {
-	HubBaseURL    string
-	AgentToken    string
-	HTTPListen    string
-	HTTPPublic    string
-	HTTPSecret    string
-	LateThreshold time.Duration
-	PollInterval  time.Duration
-	DataDir       string
-	BroadcastBind string
-	BroadcastBin  string
-	StreamBackend string // "builtin" | "voxel_bin" | "" (legacy: BroadcastBin ⇒ voxel_bin)
-	FifoDir       string
-	VoxelAPK      string
-	ChunkSize     int
-	FeederPace    string // "realtime" | "max"
-	Screens       []Screen
+	HubBaseURL     string
+	AgentToken     string
+	HTTPListen     string
+	HTTPPublic     string
+	HTTPSecret     string
+	LateThreshold  time.Duration
+	PollInterval   time.Duration
+	DataDir        string
+	BroadcastBind  string
+	BroadcastBin   string
+	StreamBackend  string // "builtin" | "voxel_bin" | "" (legacy: BroadcastBin ⇒ voxel_bin)
+	FifoDir        string
+	VoxelAPK       string
+	ChunkSize      int
+	FeederPace     string // "realtime" | "max"
+	StreamBufferMs int
+	AirBufferMs    int
+	Screens        []Screen
 }
 
 // VoxelPath is the production air path (stream ports + Voxel APK), as opposed to lab httpmedia+VLC.
@@ -95,22 +97,24 @@ func (f File) StreamURL(screenID int) (string, bool) {
 }
 
 type fileYAML struct {
-	HubBaseURL    string       `yaml:"hub_base_url"`
-	AgentToken    string       `yaml:"agent_token"`
-	HTTPListen    string       `yaml:"http_listen"`
-	HTTPPublic    string       `yaml:"http_public"`
-	HTTPSecret    string       `yaml:"http_secret"`
-	LateThreshold string       `yaml:"late_threshold"`
-	PollInterval  string       `yaml:"poll_interval"`
-	DataDir       string       `yaml:"data_dir"`
-	BroadcastBind string       `yaml:"broadcast_bind"`
-	BroadcastBin  string       `yaml:"broadcast_bin"`
-	StreamBackend string       `yaml:"stream_backend"`
-	FifoDir       string       `yaml:"fifo_dir"`
-	VoxelAPK      string       `yaml:"voxel_apk"`
-	ChunkSize     int          `yaml:"chunk_size"`
-	FeederPace    string       `yaml:"feeder_pace"`
-	Screens       []screenYAML `yaml:"screens"`
+	HubBaseURL     string       `yaml:"hub_base_url"`
+	AgentToken     string       `yaml:"agent_token"`
+	HTTPListen     string       `yaml:"http_listen"`
+	HTTPPublic     string       `yaml:"http_public"`
+	HTTPSecret     string       `yaml:"http_secret"`
+	LateThreshold  string       `yaml:"late_threshold"`
+	PollInterval   string       `yaml:"poll_interval"`
+	DataDir        string       `yaml:"data_dir"`
+	BroadcastBind  string       `yaml:"broadcast_bind"`
+	BroadcastBin   string       `yaml:"broadcast_bin"`
+	StreamBackend  string       `yaml:"stream_backend"`
+	FifoDir        string       `yaml:"fifo_dir"`
+	VoxelAPK       string       `yaml:"voxel_apk"`
+	ChunkSize      int          `yaml:"chunk_size"`
+	FeederPace     string       `yaml:"feeder_pace"`
+	StreamBufferMs int          `yaml:"stream_buffer_ms"`
+	AirBufferMs    int          `yaml:"air_buffer_ms"`
+	Screens        []screenYAML `yaml:"screens"`
 }
 
 type screenYAML struct {
@@ -138,27 +142,35 @@ func Load(path string) (File, error) {
 		return File{}, err
 	}
 	cfg := File{
-		HubBaseURL:    doc.HubBaseURL,
-		AgentToken:    doc.AgentToken,
-		HTTPListen:    doc.HTTPListen,
-		HTTPPublic:    doc.HTTPPublic,
-		HTTPSecret:    doc.HTTPSecret,
-		LateThreshold: 2 * time.Second,
-		PollInterval:  time.Minute,
-		DataDir:       doc.DataDir,
-		BroadcastBind: doc.BroadcastBind,
-		BroadcastBin:  doc.BroadcastBin,
-		StreamBackend: doc.StreamBackend,
-		FifoDir:       doc.FifoDir,
-		VoxelAPK:      doc.VoxelAPK,
-		ChunkSize:     18800,
-		FeederPace:    "realtime",
+		HubBaseURL:     doc.HubBaseURL,
+		AgentToken:     doc.AgentToken,
+		HTTPListen:     doc.HTTPListen,
+		HTTPPublic:     doc.HTTPPublic,
+		HTTPSecret:     doc.HTTPSecret,
+		LateThreshold:  2 * time.Second,
+		PollInterval:   time.Minute,
+		DataDir:        doc.DataDir,
+		BroadcastBind:  doc.BroadcastBind,
+		BroadcastBin:   doc.BroadcastBin,
+		StreamBackend:  doc.StreamBackend,
+		FifoDir:        doc.FifoDir,
+		VoxelAPK:       doc.VoxelAPK,
+		ChunkSize:      18800,
+		FeederPace:     "realtime",
+		StreamBufferMs: 1500,
+		AirBufferMs:    1500,
 	}
 	if doc.ChunkSize != 0 {
 		cfg.ChunkSize = doc.ChunkSize
 	}
 	if doc.FeederPace != "" {
 		cfg.FeederPace = doc.FeederPace
+	}
+	if doc.StreamBufferMs != 0 {
+		cfg.StreamBufferMs = doc.StreamBufferMs
+	}
+	if doc.AirBufferMs != 0 {
+		cfg.AirBufferMs = doc.AirBufferMs
 	}
 	if err := cfg.applyDurations(doc); err != nil {
 		return File{}, err
@@ -207,6 +219,12 @@ func (f *File) validate(doc fileYAML) error {
 
 	if f.StreamBackend != "" && f.StreamBackend != "builtin" && f.StreamBackend != "voxel_bin" {
 		return fmt.Errorf("stream_backend must be builtin or voxel_bin")
+	}
+	if err := validateBufferMs("stream_buffer_ms", f.StreamBufferMs); err != nil {
+		return err
+	}
+	if err := validateBufferMs("air_buffer_ms", f.AirBufferMs); err != nil {
+		return err
 	}
 	voxel := f.VoxelPath()
 	if !voxel && len(doc.Screens) == 0 {
@@ -265,6 +283,13 @@ func (f *File) validate(doc fileYAML) error {
 			return fmt.Errorf("device_kind must be tv or mediabox")
 		}
 		f.Screens = append(f.Screens, Screen(screen))
+	}
+	return nil
+}
+
+func validateBufferMs(name string, ms int) error {
+	if ms < 500 || ms > 1500 {
+		return fmt.Errorf("%s must be between 500 and 1500", name)
 	}
 	return nil
 }

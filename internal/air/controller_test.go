@@ -15,6 +15,7 @@ import (
 type memTV struct {
 	mu       sync.Mutex
 	urls     []string
+	bufs     []int
 	stops    int
 	startErr error
 }
@@ -26,6 +27,7 @@ func (m *memTV) StartStream(ctx context.Context, url string, bufferMs int) error
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.urls = append(m.urls, url)
+	m.bufs = append(m.bufs, bufferMs)
 	return nil
 }
 func (m *memTV) Stop(ctx context.Context) error {
@@ -64,6 +66,9 @@ func TestControllerStartFeedsAndStartsTV(t *testing.T) {
 	defer tv.mu.Unlock()
 	if len(tv.urls) != 1 {
 		t.Fatalf("urls=%v", tv.urls)
+	}
+	if len(tv.bufs) != 1 || tv.bufs[0] != 1500 {
+		t.Fatalf("bufs=%v want 1500", tv.bufs)
 	}
 }
 

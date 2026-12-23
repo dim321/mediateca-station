@@ -14,35 +14,40 @@ import (
 
 const joinNullPackets = 100
 
+const defaultAirBufferMs = 1500
+
 type TV interface {
 	StartStream(ctx context.Context, url string, bufferMs int) error
 	Stop(ctx context.Context) error
 }
 
 type StartReq struct {
-	ScreenID int
-	Serial   string
-	Port     int
-	MediaID  int
-	Duration time.Duration
+	ScreenID    int
+	Serial      string
+	Port        int
+	MediaID     int
+	Duration    time.Duration
+	Orientation string
 }
 
 type channel struct {
-	mediaID int
-	writer  io.WriteCloser
-	cancel  context.CancelFunc
-	done    chan struct{}
-	viewers map[int]string // screenID -> serial
+	mediaID  int
+	writer   io.WriteCloser
+	cancel   context.CancelFunc
+	done     chan struct{}
+	viewers  map[int]string // screenID -> serial
+	timeline *feeder.Timeline
 }
 
 type Controller struct {
-	OpenWriter func(port int) (io.WriteCloser, error)
-	NewTV      func(serial string) TV
-	MediaPath  func(id int) string
-	StreamURL  func(screenID int) string
-	Pace       string
-	ChunkSize  int
-	Log        *slog.Logger
+	OpenWriter  func(port int) (io.WriteCloser, error)
+	NewTV       func(serial string) TV
+	MediaPath   func(id int) string
+	StreamURL   func(screenID int) string
+	Pace        string
+	ChunkSize   int
+	AirBufferMs int
+	Log         *slog.Logger
 
 	mu       sync.Mutex
 	channels map[int]*channel // port -> shared stream channel
@@ -105,11 +110,10 @@ func (c *Controller) Start(ctx context.Context, req StartReq) error {
 		c.mu.Unlock()
 
 		feed := &feeder.Feeder{ChunkSize: c.ChunkSize, Pace: feeder.PaceMode(c.Pace)}
+		tl := ch.timeline
 		go func() {
 			defer close(done)
-			if err := feed.FeedFileDuration(feedCtx, path, w, req.Duration); err != nil && c.Log != nil {
-				c.Log.Error("feed", "screen_id", req.ScreenID, "media_id", req.MediaID, "err", err.Error())
-			}
+			c.feedUntilDone(feedCtx, feed, path, w, req, tl)
 		}()
 		time.Sleep(100 * time.Millisecond)
 
@@ -133,11 +137,12 @@ func (c *Controller) Start(ctx context.Context, req StartReq) error {
 	feedCtx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	newCh := &channel{
-		mediaID: req.MediaID,
-		writer:  w,
-		cancel:  cancel,
-		done:    done,
-		viewers: map[int]string{req.ScreenID: req.Serial},
+		mediaID:  req.MediaID,
+		writer:   w,
+		cancel:   cancel,
+		done:     done,
+		viewers:  map[int]string{req.ScreenID: req.Serial},
+		timeline: feeder.NewTimeline(),
 	}
 
 	c.mu.Lock()
@@ -176,11 +181,10 @@ func (c *Controller) Start(ctx context.Context, req StartReq) error {
 	}
 
 	feed := &feeder.Feeder{ChunkSize: c.ChunkSize, Pace: feeder.PaceMode(c.Pace)}
+	tl := newCh.timeline
 	go func() {
 		defer close(done)
-		if err := feed.FeedFileDuration(feedCtx, path, w, req.Duration); err != nil && c.Log != nil {
-			c.Log.Error("feed", "screen_id", req.ScreenID, "media_id", req.MediaID, "err", err.Error())
-		}
+		c.feedUntilDone(feedCtx, feed, path, w, req, tl)
 	}()
 	time.Sleep(100 * time.Millisecond)
 
@@ -226,7 +230,29 @@ func (c *Controller) startViewer(ctx context.Context, req StartReq) error {
 	if url == "" {
 		return fmt.Errorf("empty stream url for screen %d", req.ScreenID)
 	}
-	return c.NewTV(req.Serial).StartStream(ctx, url, 300)
+	buf := c.AirBufferMs
+	if buf <= 0 {
+		buf = defaultAirBufferMs
+	}
+	return c.NewTV(req.Serial).StartStream(ctx, url, buf)
+}
+
+func (c *Controller) feedUntilDone(ctx context.Context, feed *feeder.Feeder, path string, w io.Writer, req StartReq, tl *feeder.Timeline) {
+	if err := feed.FeedFileDuration(ctx, path, w, req.Duration, tl); err != nil && ctx.Err() == nil && c.Log != nil {
+		c.Log.Error("feed", "screen_id", req.ScreenID, "media_id", req.MediaID, "err", err.Error())
+	}
+	ticker := time.NewTicker(40 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if err := feed.WriteNullPackets(w, 10); err != nil {
+				return
+			}
+		}
+	}
 }
 
 func (c *Controller) Stop(ctx context.Context, serial string, screenID int) error {

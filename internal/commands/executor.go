@@ -17,10 +17,11 @@ import (
 )
 
 type AgentClient interface {
-	StartStream(ctx context.Context, url string, bufferMs int) error
+	StartStream(ctx context.Context, url string, bufferMs int, orientation *int) error
 	RestartStream(ctx context.Context) error
 	Stop(ctx context.Context) error
 	Status(ctx context.Context) (tv.Status, error)
+	WaitPlaying(ctx context.Context) error
 }
 
 type DeviceClient interface {
@@ -34,12 +35,13 @@ type DeviceClient interface {
 }
 
 type Executor struct {
-	TV        func(screenID int) AgentClient
-	Device    func(screenID int) DeviceClient
-	Screen    func(id int) (config.Screen, bool)
-	StreamURL func(id int) string
-	APKPath   func() string
-	Upload    func(ctx context.Context, url string, r io.Reader, contentType string) error
+	TV                func(screenID int) AgentClient
+	Device            func(screenID int) DeviceClient
+	Screen            func(id int) (config.Screen, bool)
+	StreamURL         func(id int) string
+	ScreenOrientation func(id int) string
+	APKPath           func() string
+	Upload            func(ctx context.Context, url string, r io.Reader, contentType string) error
 
 	screenMu sync.Map // int → *sync.Mutex
 }
@@ -75,8 +77,23 @@ func (e *Executor) Run(ctx context.Context, cmd hub.Command) (res hub.CommandRes
 		if url == "" {
 			return failResult(cmd.ID, "missing_stream_url")
 		}
-		buf := paramInt(cmd.Params, "buffer_ms", 300)
-		err = agent.StartStream(ctx, url, buf)
+		buf := paramInt(cmd.Params, "buffer_ms", tv.DefaultBufferMs)
+		var orient *int
+		if _, ok := cmd.Params["orientation"]; ok {
+			code := paramInt(cmd.Params, "orientation", -1)
+			if code < 0 || code > 3 {
+				return failResult(cmd.ID, "invalid_orientation")
+			}
+			orient = &code
+		} else if e.ScreenOrientation != nil {
+			if mapped, ok := tv.VoxelOrientationCode(e.ScreenOrientation(cmd.ScreenID)); ok {
+				orient = &mapped
+			}
+		}
+		err = agent.StartStream(ctx, url, buf, orient)
+		if err == nil {
+			err = agent.WaitPlaying(ctx)
+		}
 	case "restart_stream":
 		err = agent.RestartStream(ctx)
 	case "stop":

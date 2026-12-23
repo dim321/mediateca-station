@@ -30,12 +30,15 @@ printf '%s\n' "$cfg" | grep -qx 'stream_backend: "builtin"' || fail "stream_back
 if printf '%s\n' "$cfg" | grep -q '^broadcast_bin:'; then
   fail "deploy config must not require broadcast_bin"
 fi
-printf '%s\n' "$cfg" | grep -qx 'voxel_apk: "/home/voxel/apk/voxel-debug.apk"' || fail "voxel_apk path"
+printf '%s\n' "$cfg" | grep -qx 'voxel_apk: "/home/voxel/apk/voxel-mediastream.apk"' || fail "voxel_apk path"
+printf '%s\n' "$cfg" | grep -qx 'stream_buffer_ms: 1500' || fail "stream_buffer_ms"
+printf '%s\n' "$cfg" | grep -qx 'air_buffer_ms: 1500' || fail "air_buffer_ms"
 if printf '%s\n' "$cfg" | grep -q '/home/stream/apk'; then
   fail "deploy config must not place APK under /home/stream"
 fi
 
 setup=$(remote_setup_script)
+printf '%s\n' "$setup" | sh -n || fail "setup syntax"
 printf '%s\n' "$setup" | grep -q '/home/voxel/apk' || fail "setup must create /home/voxel/apk"
 if printf '%s\n' "$setup" | grep -q '/home/stream'; then
   fail "setup must not create /home/stream"
@@ -43,17 +46,19 @@ fi
 printf '%s\n' "$setup" | grep -q 'chmod o+x /home/voxel' || fail "setup must make /home/voxel traversable for mediateca"
 printf '%s\n' "$setup" | grep -q 'install -d -m 0750 -o root -g mediateca /etc/mediateca-station' || fail "setup must make /etc/mediateca-station traversable by mediateca"
 printf '%s\n' "$setup" | grep -q 'apt_install wireguard' || fail "setup must install wireguard"
+printf '%s\n' "$setup" | grep -q 'place_wg0_conf /etc/wireguard' || fail "setup must copy wg0.conf from voxel home"
+printf '%s\n' "$setup" | grep -q 'find_voxel_wireguard_conf' || fail "setup must search voxel home for a WireGuard config"
 printf '%s\n' "$setup" | grep -qx 'export LC_ALL=C.UTF-8' || fail "setup must pin locale"
 
 fake_root=$(mktemp -d)
 mkdir -p "$fake_root/deploy"
 if require_repo_apk "$fake_root" >/dev/null 2>"$tmp/apk-err"; then
-  fail "require_repo_apk must fail without deploy/voxel-debug.apk"
+  fail "require_repo_apk must fail without deploy/voxel-release-1.1.11.apk"
 fi
-grep -q 'deploy/voxel-debug.apk' "$tmp/apk-err" || fail "missing apk error text"
-printf 'apk' >"$fake_root/deploy/voxel-debug.apk"
+grep -q 'deploy/voxel-release-1.1.11.apk' "$tmp/apk-err" || fail "missing apk error text"
+printf 'apk' >"$fake_root/deploy/voxel-release-1.1.11.apk"
 got_apk=$(require_repo_apk "$fake_root") || fail "require_repo_apk with file"
-[ "$got_apk" = "$fake_root/deploy/voxel-debug.apk" ] || fail "apk path: $got_apk"
+[ "$got_apk" = "$fake_root/deploy/voxel-release-1.1.11.apk" ] || fail "apk path: $got_apk"
 rm -rf "$fake_root"
 
 hosts=$(printf '%s\n' '127.0.0.1 localhost' "1.2.3.4 $HUB_HOSTNAME" | render_hosts_file)
@@ -144,6 +149,10 @@ printf '%s\n' "$apply" | grep -qx 'export LC_ALL=C.UTF-8' || fail "apply must pi
 printf '%s\n' "$apply" | grep -q 'renderer="networkd"' || fail "apply renderer"
 printf '%s\n' "$apply" | grep -q "mac=\"$mac\"" || fail "apply mac"
 printf '%s\n' "$apply" | grep -q '10.20.0.0/22' || fail "apply vpn subnet"
+printf '%s\n' "$apply" | grep -q 'place_wg0_conf /etc/wireguard' || fail "apply must copy wg0.conf from voxel home"
+printf '%s\n' "$apply" | grep -q 'ensure_wg0_from_config' || fail "apply must bring wg0 up from the installed config"
+printf '%s\n' "$apply" | grep -q 'wg-quick@wg0 is not enabled for autostart' || fail "apply must verify wg autostart"
+printf '%s\n' "$apply" | grep -q 'wg0 is not up' || fail "apply must verify the VPN client is up"
 restart_at=$(printf '%s\n' "$apply" | grep -n 'systemctl restart wg-quick@wg0' | head -n 1 | cut -d: -f1)
 enable_at=$(printf '%s\n' "$apply" | grep -n 'systemctl enable wg-quick@wg0' | head -n 1 | cut -d: -f1)
 [ -n "$restart_at" ] && [ -n "$enable_at" ] || fail "wg start and enable"
@@ -193,10 +202,62 @@ got=$(printf '%s\n' 'AA:BB:CC:DD:EE:11	pci	0	pci-0000:01:00.0' 'aa:bb:cc:dd:ee:3
 got=$(printf '%s\n' 'aa:bb:cc:dd:ee:01	pci	0	pci-0000:01:00.0' | sh -c "$(detect_onboard_mac_script)" -- --select)
 [ "$got" = "aa:bb:cc:dd:ee:01" ] || fail "detect script select: $got"
 
+wg_home="$tmp/voxel-home"
+wg_dest="$tmp/wireguard"
+mkdir -p "$wg_home/vpn" "$wg_home/.hidden" "$wg_dest"
+cat > "$tmp/wg-valid.conf" <<'EOF'
+[Interface]
+PrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEE=
+Address = 10.20.0.10/22
+
+[Peer]
+PublicKey = BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBEE=
+AllowedIPs = 10.20.0.0/22
+Endpoint = 10.20.0.1:51820
+EOF
+printf '%s\n' 'server {' '  listen 80;' '}' > "$tmp/nginx.conf"
+is_wireguard_conf "$tmp/wg-valid.conf" || fail "valid wg conf rejected"
+if is_wireguard_conf "$tmp/nginx.conf"; then
+  fail "non-wireguard conf accepted"
+fi
+if is_wireguard_conf "$tmp/missing.conf"; then
+  fail "missing conf accepted"
+fi
+
+cp "$tmp/wg-valid.conf" "$wg_home/site.conf"
+cp "$tmp/nginx.conf" "$wg_home/notes.conf"
+got=$(find_voxel_wireguard_conf "$wg_home") || fail "fallback conf not found"
+[ "$got" = "$wg_home/site.conf" ] || fail "fallback conf: $got"
+
+cp "$tmp/wg-valid.conf" "$wg_home/vpn/wg0.conf"
+got=$(find_voxel_wireguard_conf "$wg_home") || fail "nested wg0.conf not found"
+[ "$got" = "$wg_home/vpn/wg0.conf" ] || fail "nested wg0.conf: $got"
+
+cp "$tmp/wg-valid.conf" "$wg_home/wg0.conf"
+got=$(find_voxel_wireguard_conf "$wg_home") || fail "home wg0.conf not found"
+[ "$got" = "$wg_home/wg0.conf" ] || fail "home wg0.conf: $got"
+
+cp "$tmp/wg-valid.conf" "$wg_home/.hidden/wg0.conf"
+rm -f "$wg_home/wg0.conf" "$wg_home/vpn/wg0.conf" "$wg_home/site.conf"
+if find_voxel_wireguard_conf "$wg_home" >/dev/null; then
+  fail "hidden or invalid conf must not be selected"
+fi
+
+cp "$tmp/wg-valid.conf" "$wg_home/office.conf"
+got=$(place_wg0_conf "$wg_dest" "$wg_home") || fail "place wg0.conf"
+[ "$got" = "$wg_dest/wg0.conf" ] || fail "placed path: $got"
+[ -f "$wg_dest/wg0.conf" ] || fail "wg0.conf was not copied"
+cmp -s "$wg_home/office.conf" "$wg_dest/wg0.conf" || fail "copied conf differs"
+mode=$(stat -c %a "$wg_dest/wg0.conf")
+[ "$mode" = 600 ] || fail "wg0.conf mode $mode"
+printf '%s\n' 'keep-me' > "$wg_dest/wg0.conf"
+place_wg0_conf "$wg_dest" "$wg_home" >/dev/null || fail "existing dest must be kept"
+grep -qx 'keep-me' "$wg_dest/wg0.conf" || fail "existing wg0.conf was overwritten"
+
 [ "$(apk_copy_action 0 1)" = skip ] || fail "existing apk is skipped"
 [ "$(apk_copy_action 0 0)" = copy ] || fail "missing apk is copied"
 [ "$(apk_copy_action 1 1)" = copy ] || fail "force copies existing apk"
-[ "$(apk_skip_message 192.168.1.204)" = "192.168.1.204: /home/voxel/apk/voxel-debug.apk уже есть, копирование пропускается" ] || fail "skip message"
+[ "$(apk_skip_message 192.168.1.204)" = "192.168.1.204: /home/voxel/apk/voxel-mediastream.apk уже есть, копирование пропускается" ] || fail "skip message"
 
 parse_install_args -f "$tmp/inv"
 [ "$force_apk" = 1 ] || fail "force flag"

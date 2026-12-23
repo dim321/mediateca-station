@@ -31,6 +31,20 @@ func writeConfig(t *testing.T, body string, mode os.FileMode) string {
 	return path
 }
 
+func TestLoadBufferDefaultsAndRejectsOutOfRange(t *testing.T) {
+	cfg, err := Load(writeConfig(t, validYAML, 0o600))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.StreamBufferMs != 1500 || cfg.AirBufferMs != 1500 {
+		t.Fatalf("buffers stream=%d air=%d", cfg.StreamBufferMs, cfg.AirBufferMs)
+	}
+	bad := validYAML + "\nstream_buffer_ms: 200\n"
+	if _, err := Load(writeConfig(t, bad, 0o600)); err == nil {
+		t.Fatal("expected stream_buffer_ms 200 to fail")
+	}
+}
+
 func TestLoadDefaultsAndScreens(t *testing.T) {
 	cfg, err := Load(writeConfig(t, validYAML, 0o600))
 	if err != nil {
