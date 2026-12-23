@@ -98,6 +98,8 @@ type Agent struct {
 	// detectedDeviceKind caches MAC → kind from the last successful fetch_screens probe.
 	detectedDeviceKind map[string]string
 	detectedKindMu     sync.RWMutex
+	playerVersionMu    sync.Mutex
+	playerVersionSeen  map[int]string
 	// Test seams for screenTelemetry (nil = production defaults).
 	wakefulnessFn func(ctx context.Context, serial string) (string, error)
 	reachableFn   func(ctx context.Context, serial string) bool
@@ -186,17 +188,19 @@ func newAgent(cfg config.File, h Hub, p Player, log *slog.Logger) (*Agent, error
 			return nil, err
 		}
 		vm := &voxel.Manager{
-			Bin:     cfg.BroadcastBin,
-			FifoDir: cfg.FifoDir,
-			DataDir: cfg.DataDir,
-			Bind:    cfg.BroadcastBind,
-			Builtin: cfg.UseBuiltinStreamer(),
+			Bin:            cfg.BroadcastBin,
+			FifoDir:        cfg.FifoDir,
+			DataDir:        cfg.DataDir,
+			Bind:           cfg.BroadcastBind,
+			Builtin:        cfg.UseBuiltinStreamer(),
+			StreamBufferMs: cfg.StreamBufferMs,
 		}
 		a.voxel = vm
 		ctrl := &air.Controller{
-			Pace:      cfg.FeederPace,
-			ChunkSize: cfg.ChunkSize,
-			Log:       log,
+			Pace:        cfg.FeederPace,
+			ChunkSize:   cfg.ChunkSize,
+			AirBufferMs: cfg.AirBufferMs,
+			Log:         log,
 			NewTV: func(serial string) air.TV {
 				return tv.ScreenPlayer{
 					Agent: tv.NewAgent(serial),
@@ -784,7 +788,7 @@ func defaultEnsureDiscoveredTV(ctx context.Context, ip, apk string) error {
 	if !strings.Contains(ip, ":") {
 		serial = net.JoinHostPort(ip, "5555")
 	}
-	d := &tv.Device{Serial: serial, Runner: tv.ExecRunner{}}
+	d := &tv.Device{Serial: serial, Runner: tv.ExecRunner{}, Agent: tv.NewAgent(serial)}
 	return d.EnsurePackageInstalled(ctx, tv.VoxelPackage, apk)
 }
 
@@ -832,7 +836,8 @@ func (a *Agent) commandExecutor() commandRunner {
 			}
 			return u
 		},
-		APKPath: func() string { return a.cfg.VoxelAPK },
+		APKPath:           func() string { return a.cfg.VoxelAPK },
+		ScreenOrientation: a.screenOrientation,
 		TV: func(screenID int) commands.AgentClient {
 			screen, ok := a.screenByID(screenID)
 			if !ok || screen.ADBSerial == "" {
@@ -1111,11 +1116,12 @@ func (a *Agent) apply(ctx context.Context, serial string, cmd schedule.Command) 
 				return
 			}
 			if err := a.air.Start(ctx, air.StartReq{
-				ScreenID: cmd.ScreenID,
-				Serial:   serial,
-				Port:     screen.StreamPort,
-				MediaID:  cmd.Entry.Media.ID,
-				Duration: cmd.Entry.Duration,
+				ScreenID:    cmd.ScreenID,
+				Serial:      serial,
+				Port:        screen.StreamPort,
+				MediaID:     cmd.Entry.Media.ID,
+				Duration:    cmd.Entry.Duration,
+				Orientation: a.screenOrientation(cmd.ScreenID),
 			}); err != nil {
 				a.log.Error("air start failed", "screen_id", cmd.ScreenID, "media_id", cmd.Entry.Media.ID, "err", err.Error())
 				_ = a.air.Stop(ctx, serial, cmd.ScreenID)
@@ -1580,6 +1586,12 @@ func (a *Agent) setDisplayOrientation(ctx context.Context, serial, orientation s
 	if a.setOrientationFn != nil {
 		return a.setOrientationFn(ctx, serial, orientation)
 	}
+	if code, ok := tv.VoxelOrientationCode(orientation); ok {
+		agent := tv.NewAgent(serial)
+		if err := agent.SetOrientation(ctx, code); err == nil {
+			return nil
+		}
+	}
 	d := &tv.Device{Serial: serial, Runner: tv.ExecRunner{}}
 	return d.SetDisplayOrientation(ctx, orientation)
 }
@@ -1645,6 +1657,7 @@ func (a *Agent) tvHealthClient(screenID int) health.ScreenClient {
 		return nil
 	}
 	return &tvScreenClient{
+		agent: a,
 		player: tv.ScreenPlayer{
 			Agent: tv.NewAgent(serial),
 			Dev: &tv.Device{
@@ -1667,15 +1680,37 @@ func (a *Agent) tvHealthClient(screenID int) health.ScreenClient {
 }
 
 type tvScreenClient struct {
+	agent     *Agent
 	player    tv.ScreenPlayer
 	streamURL func() string
 	log       *slog.Logger
 	screenID  int
 }
 
+func (c *tvScreenClient) logPlayerVersion(version string) {
+	if c.agent != nil {
+		c.agent.playerVersionMu.Lock()
+		if c.agent.playerVersionSeen == nil {
+			c.agent.playerVersionSeen = map[int]string{}
+		}
+		if c.agent.playerVersionSeen[c.screenID] == version {
+			c.agent.playerVersionMu.Unlock()
+			return
+		}
+		c.agent.playerVersionSeen[c.screenID] = version
+		c.agent.playerVersionMu.Unlock()
+	}
+	if c.log != nil {
+		c.log.Info("player health", "screen_id", c.screenID, "version", version)
+	}
+}
+
 func (c *tvScreenClient) Status(ctx context.Context) (health.TvStatus, error) {
+	if h, err := c.player.Agent.Health(ctx); err == nil && c.log != nil && h.Version != "" {
+		c.logPlayerVersion(h.Version)
+	}
 	st, err := c.player.Agent.Status(ctx)
-	return health.TvStatus{Playing: st.Playing}, err
+	return health.TvStatus{Playing: st.Playing, URL: st.URL}, err
 }
 
 func (c *tvScreenClient) RestartStream(ctx context.Context) error {
@@ -1683,7 +1718,7 @@ func (c *tvScreenClient) RestartStream(ctx context.Context) error {
 	if c.streamURL != nil {
 		url = c.streamURL()
 	}
-	err := c.player.Recover(ctx, url, 300)
+	err := c.player.Recover(ctx, url, tv.DefaultBufferMs)
 	if err != nil && c.log != nil {
 		c.log.Error("player recover", "screen_id", c.screenID, "err", err.Error())
 	}

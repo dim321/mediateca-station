@@ -164,7 +164,13 @@ func TestManagerBuiltinStartsHTTP(t *testing.T) {
 		t.Fatalf("content-type=%s", resp.Header.Get("Content-Type"))
 	}
 
-	payload := []byte{0x47, 0x1f, 0xff, 0x10}
+	payload := make([]byte, 188*3)
+	payload[0], payload[1], payload[2], payload[3] = 0x47, 0x40, 0x00, 0x10
+	payload[188], payload[189], payload[190], payload[191] = 0x47, 0x40, 0x10, 0x10
+	payload[192], payload[193] = 0x00, 0x02
+	payload[376], payload[377], payload[378], payload[379] = 0x47, 0x41, 0x00, 0x10
+	payload[380], payload[381], payload[382], payload[383] = 0, 0, 1, 0xe0
+	payload[389], payload[390], payload[391], payload[392] = 0, 0, 1, 0x65
 	w, err := m.OpenFifo(port)
 	if err != nil {
 		t.Fatal(err)
@@ -174,7 +180,7 @@ func TestManagerBuiltinStartsHTTP(t *testing.T) {
 	}
 	_ = w.Close()
 
-	buf := make([]byte, len(payload))
+	buf := make([]byte, 188)
 	done := make(chan error, 1)
 	go func() {
 		_, err := io.ReadFull(resp.Body, buf)
@@ -188,8 +194,8 @@ func TestManagerBuiltinStartsHTTP(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("timeout reading stream")
 	}
-	if string(buf) != string(payload) {
-		t.Fatalf("got %v", buf)
+	if buf[0] != 0x47 {
+		t.Fatalf("got %v", buf[:4])
 	}
 
 	// Ensure is idempotent while running.

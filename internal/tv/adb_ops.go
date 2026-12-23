@@ -65,6 +65,8 @@ type Device struct {
 	WOL         func(mac string) error
 	// Pause waits between reconnect/WOL attempts. Tests inject a no-op.
 	Pause func(time.Duration)
+	// Agent is the :8989 player client. Nil uses NewAgent(Serial).
+	Agent *Agent
 }
 
 func (d *Device) runner() Runner {
@@ -465,14 +467,29 @@ func (d *Device) PackageInstalled(ctx context.Context, pkg string) (bool, error)
 	return false, nil
 }
 
-// EnsurePackageInstalled installs apk when pkg is not on the device.
-// It does not launch the activity (unlike EnsureApp).
+// EnsurePackageInstalled installs apk when pkg is not on the device, or when
+// /api/health reports a version other than TargetVersion. It does not launch
+// the activity (unlike EnsureApp).
 func (d *Device) EnsurePackageInstalled(ctx context.Context, pkg, apk string) error {
 	ok, err := d.PackageInstalled(ctx, pkg)
 	if err != nil {
 		return err
 	}
 	if ok {
+		agent := d.Agent
+		if agent == nil {
+			agent = NewAgent(d.Serial)
+		}
+		h, herr := agent.Health(ctx)
+		if herr == nil && h.Version == TargetVersion {
+			return nil
+		}
+		if herr == nil && h.Version != "" && h.Version != TargetVersion {
+			if apk == "" {
+				return fmt.Errorf("apk path is empty")
+			}
+			return d.InstallAPK(ctx, apk)
+		}
 		return nil
 	}
 	if apk == "" {
@@ -482,6 +499,14 @@ func (d *Device) EnsurePackageInstalled(ctx context.Context, pkg, apk string) er
 }
 
 func (d *Device) EnsureApp(ctx context.Context, agent *Agent, apk string) error {
+	if h, err := agent.Health(ctx); err == nil && h.OK && (h.Version == "" || h.Version == TargetVersion) {
+		return nil
+	} else if err == nil && h.Version != "" && h.Version != TargetVersion {
+		if err := d.InstallAPK(ctx, apk); err != nil {
+			return err
+		}
+		return d.LaunchMain(ctx)
+	}
 	if _, err := agent.Status(ctx); err == nil {
 		return nil
 	}

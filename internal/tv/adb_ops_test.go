@@ -2,6 +2,7 @@ package tv
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -413,13 +414,32 @@ func TestPackageInstalledFalse(t *testing.T) {
 }
 
 func TestEnsurePackageInstalledSkipsWhenPresent(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "version": "1.1.11"})
+	}))
+	defer srv.Close()
 	r := &recRunner{out: []byte("package:/data/app/x.apk\n")}
-	d := &Device{Serial: "1.2.3.4:5555", Runner: r}
+	d := &Device{Serial: "1.2.3.4:5555", Runner: r, Agent: &Agent{BaseURL: srv.URL, HTTP: srv.Client()}}
 	if err := d.EnsurePackageInstalled(context.Background(), VoxelPackage, "/apk/x.apk"); err != nil {
 		t.Fatal(err)
 	}
 	if r.hasSubslice("install") {
 		t.Fatalf("unexpected install %v", r.calls)
+	}
+}
+
+func TestEnsurePackageInstalledUpgradesOldVersion(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "version": "1.0.0"})
+	}))
+	defer srv.Close()
+	r := &recRunner{out: []byte("package:/data/app/x.apk\n")}
+	d := &Device{Serial: "1.2.3.4:5555", Runner: r, Agent: &Agent{BaseURL: srv.URL, HTTP: srv.Client()}}
+	if err := d.EnsurePackageInstalled(context.Background(), VoxelPackage, "/apk/voxel-mediastream.apk"); err != nil {
+		t.Fatal(err)
+	}
+	if !r.hasSubslice("install", "-r", "/apk/voxel-mediastream.apk") {
+		t.Fatalf("expected upgrade install: %v", r.calls)
 	}
 }
 

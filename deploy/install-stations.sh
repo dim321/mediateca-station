@@ -12,8 +12,8 @@ SSH_USER=voxel
 # SSH_PORT=5956
 SSH_PORT=22
 TAB=$(printf '\t')
-DEFAULT_VOXEL_APK=/home/voxel/apk/voxel-debug.apk
-REPO_VOXEL_APK_REL=deploy/voxel-debug.apk
+DEFAULT_VOXEL_APK=/home/voxel/apk/voxel-mediastream.apk
+REPO_VOXEL_APK_REL=deploy/voxel-release-1.1.11.apk
 
 validate_token() {
 	token=$1
@@ -72,6 +72,8 @@ fifo_dir: "/var/lib/mediateca-station/fifo"
 voxel_apk: "$DEFAULT_VOXEL_APK"
 chunk_size: 18800
 feeder_pace: "realtime"
+stream_buffer_ms: 1500
+air_buffer_ms: 1500
 EOF
 }
 
@@ -1035,11 +1037,11 @@ install_one() {
 				return 1
 			fi
 		fi
-		if ! scp $ssh_opts "$apk_src" "${SSH_USER}@${ip}:/tmp/voxel-debug.apk.new"; then
+		if ! scp $ssh_opts "$apk_src" "${SSH_USER}@${ip}:/tmp/voxel-mediastream.apk.new"; then
 			echo "failed $ip $stage" >&2
 			return 1
 		fi
-		if ! ssh $ssh_opts "${SSH_USER}@${ip}" "sudo install -d -m 0755 -o voxel -g voxel /home/voxel/apk && sudo chmod o+x /home/voxel && sudo install -m 0644 -o voxel -g voxel /tmp/voxel-debug.apk.new $DEFAULT_VOXEL_APK && rm -f /tmp/voxel-debug.apk.new"; then
+		if ! ssh $ssh_opts "${SSH_USER}@${ip}" "sudo install -d -m 0755 -o voxel -g voxel /home/voxel/apk && sudo chmod o+x /home/voxel && sudo install -m 0644 -o voxel -g voxel /tmp/voxel-mediastream.apk.new $DEFAULT_VOXEL_APK && rm -f /tmp/voxel-mediastream.apk.new"; then
 			echo "failed $ip $stage" >&2
 			return 1
 		fi

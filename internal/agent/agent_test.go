@@ -208,6 +208,7 @@ func newTestAgent(t *testing.T, cfg config.File, h *fakeHub, p *fakePlayer) (*Ag
 	}
 	a.probeDeviceKind = func(context.Context, string) (string, error) { return config.DeviceKindTV, nil }
 	a.pinStaticDHCP = func(string, string) error { return nil }
+	a.setOrientationFn = func(context.Context, string, string) error { return nil }
 	t.Cleanup(a.waitCacheIdle)
 	return a, &buf
 }
@@ -1644,20 +1645,31 @@ func TestLocalYAMLIgnoresHubWiring(t *testing.T) {
 }
 
 func TestHealthRecoverLaunchesMissingActivity(t *testing.T) {
-	var hits atomic.Int32
+	var healthHits atomic.Int32
 	var started string
+	var startHits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		if r.URL.Path == "/api/start_stream" {
+		switch r.URL.Path {
+		case "/api/health":
+			if healthHits.Add(1) <= 2 {
+				http.Error(w, "down", http.StatusServiceUnavailable)
+				return
+			}
+			_, _ = w.Write([]byte(`{"ok":true,"version":"1.1.11"}`))
+		case "/api/start_stream":
+			startHits.Add(1)
 			started = r.URL.Query().Get("url")
 			_, _ = w.Write([]byte(`{"ok":true}`))
-			return
-		}
-		if hits.Add(1) == 1 {
+		case "/api/status":
+			if startHits.Load() > 0 {
+				_, _ = w.Write([]byte(`{"playing":true,"url":"http://192.168.33.1:8091/","buffer_ms":1500}`))
+				return
+			}
 			_, _ = w.Write([]byte(`{"playing":false,"url":"","buffer_ms":0}`))
-			return
+		default:
+			_, _ = w.Write([]byte(`{"ok":true}`))
 		}
-		_, _ = w.Write([]byte(`{"playing":false,"url":"http://192.168.33.1:8091/","buffer_ms":300}`))
 	}))
 	defer srv.Close()
 	runner := &adbCallRunner{}
@@ -1672,7 +1684,7 @@ func TestHealthRecoverLaunchesMissingActivity(t *testing.T) {
 	if err := c.RestartStream(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if started != "http://192.168.33.1:8091/" || !runner.saw("--es", "url", "http://192.168.33.1:8091/", "--ei", "buffer_ms", "300") {
+	if started != "http://192.168.33.1:8091/" || !runner.saw("--es", "url", "http://192.168.33.1:8091/", "--ei", "buffer_ms", "1500") {
 		t.Fatalf("started=%q calls=%v", started, runner.calls)
 	}
 }

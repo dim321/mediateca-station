@@ -30,7 +30,9 @@ printf '%s\n' "$cfg" | grep -qx 'stream_backend: "builtin"' || fail "stream_back
 if printf '%s\n' "$cfg" | grep -q '^broadcast_bin:'; then
   fail "deploy config must not require broadcast_bin"
 fi
-printf '%s\n' "$cfg" | grep -qx 'voxel_apk: "/home/voxel/apk/voxel-debug.apk"' || fail "voxel_apk path"
+printf '%s\n' "$cfg" | grep -qx 'voxel_apk: "/home/voxel/apk/voxel-mediastream.apk"' || fail "voxel_apk path"
+printf '%s\n' "$cfg" | grep -qx 'stream_buffer_ms: 1500' || fail "stream_buffer_ms"
+printf '%s\n' "$cfg" | grep -qx 'air_buffer_ms: 1500' || fail "air_buffer_ms"
 if printf '%s\n' "$cfg" | grep -q '/home/stream/apk'; then
   fail "deploy config must not place APK under /home/stream"
 fi
@@ -51,12 +53,12 @@ printf '%s\n' "$setup" | grep -qx 'export LC_ALL=C.UTF-8' || fail "setup must pi
 fake_root=$(mktemp -d)
 mkdir -p "$fake_root/deploy"
 if require_repo_apk "$fake_root" >/dev/null 2>"$tmp/apk-err"; then
-  fail "require_repo_apk must fail without deploy/voxel-debug.apk"
+  fail "require_repo_apk must fail without deploy/voxel-release-1.1.11.apk"
 fi
-grep -q 'deploy/voxel-debug.apk' "$tmp/apk-err" || fail "missing apk error text"
-printf 'apk' >"$fake_root/deploy/voxel-debug.apk"
+grep -q 'deploy/voxel-release-1.1.11.apk' "$tmp/apk-err" || fail "missing apk error text"
+printf 'apk' >"$fake_root/deploy/voxel-release-1.1.11.apk"
 got_apk=$(require_repo_apk "$fake_root") || fail "require_repo_apk with file"
-[ "$got_apk" = "$fake_root/deploy/voxel-debug.apk" ] || fail "apk path: $got_apk"
+[ "$got_apk" = "$fake_root/deploy/voxel-release-1.1.11.apk" ] || fail "apk path: $got_apk"
 rm -rf "$fake_root"
 
 hosts=$(printf '%s\n' '127.0.0.1 localhost' "1.2.3.4 $HUB_HOSTNAME" | render_hosts_file)
@@ -255,7 +257,7 @@ grep -qx 'keep-me' "$wg_dest/wg0.conf" || fail "existing wg0.conf was overwritte
 [ "$(apk_copy_action 0 1)" = skip ] || fail "existing apk is skipped"
 [ "$(apk_copy_action 0 0)" = copy ] || fail "missing apk is copied"
 [ "$(apk_copy_action 1 1)" = copy ] || fail "force copies existing apk"
-[ "$(apk_skip_message 192.168.1.204)" = "192.168.1.204: /home/voxel/apk/voxel-debug.apk уже есть, копирование пропускается" ] || fail "skip message"
+[ "$(apk_skip_message 192.168.1.204)" = "192.168.1.204: /home/voxel/apk/voxel-mediastream.apk уже есть, копирование пропускается" ] || fail "skip message"
 
 parse_install_args -f "$tmp/inv"
 [ "$force_apk" = 1 ] || fail "force flag"

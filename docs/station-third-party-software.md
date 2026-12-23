@@ -60,7 +60,7 @@ Hub schedule → station cache → httpmedia (:http_listen) → ADB am start →
 
 ### 2.4. HTTP MPEG-TS streamer
 
-**Builtin (рекомендуемый путь):** `internal/stream` в том же бинарнике. При `stream_backend: builtin` `voxel.Manager` не делает `exec` внешнего `broadcast`: Listen на `broadcast_bind:port`, чтение FIFO, non-blocking fan-out (медленных клиентов drop-oldest / disconnect).
+**Builtin (рекомендуемый путь):** `internal/stream` в том же бинарнике. При `stream_backend: builtin` `voxel.Manager` не делает `exec` внешнего `broadcast`: Listen на `broadcast_bind:port`, чтение FIFO, вход клиента с keyframe, очередь по времени; отставший клиент закрывается и входит заново.
 
 **Legacy Voxel `broadcast`:** только при `stream_backend: voxel_bin` или старом YAML с `broadcast_bin` (`exec broadcast_bin <fifo> :<port>`). **На чистой установке с builtin бинарник `/home/stream/bin/broadcast` не требуется и не ставится.**
 
@@ -69,11 +69,11 @@ FIFO (этап A): `{fifo_dir}/stream_{port}.ts`; запись из `air.Control
 ### 2.5. Voxel player APK на телевизоре
 
 - **Package / activity:** `com.voxel.mediastream` / `.MainActivity`.
-- **Источник в репо:** `deploy/voxel-debug.apk` (нужен `install-stations.sh`, когда файла ещё нет на мини-ПК или передан `-f`).
-- **Путь APK на ПК:** `voxel_apk` (деплой копирует в `/home/voxel/apk/voxel-debug.apk`, если файла там нет; `-f` перезаписывает; `0644`, владелец `voxel`, `/home/voxel` с `o+x` для чтения `mediateca`).
-- **HTTP API** на `:8989`: status / start_stream / restart_stream / stop (`internal/tv/agent.go`).
+- **Источник в репо:** `deploy/voxel-release-1.1.11.apk` (нужен `install-stations.sh`, когда файла ещё нет на мини-ПК или передан `-f`).
+- **Путь APK на ПК:** `voxel_apk` (деплой копирует в `/home/voxel/apk/voxel-mediastream.apk`, если файла там нет; `-f` перезаписывает; `0644`, владелец `voxel`, `/home/voxel` с `o+x` для чтения `mediateca`).
+- **HTTP API** на `:8989`: health / status / start_stream / restart_stream / stop / restart / set_orientation / get_orientation / get_volume (`internal/tv/agent.go`). `/api/sleep` станция не вызывает.
 - **Install мини-ПК:** копирует APK на диск; **не** делает `adb install` на ТВ (ТВ могут быть offline).
-- **`fetch_screens`:** после чтения leases станция оставляет только Android TV (`adb connect` и `ro.build.characteristics` содержит `tv` или `mbx`). Токен `tv` → `device_kind=tv`, `mbx` → `mediabox`; значение уходит в `command_results` и кэшируется для telemetry (не на каждом tick). Роутер и прочие DHCP-клиенты в список экранов и на хаб не попадают. Найденный ТВ, чей IP ещё не записан в `/etc/dnsmasq.static`, дописывается туда строкой `mac,ip`. На оставшихся ТВ — `pm path`; если пакета нет — `adb install -r` с локального `voxel_apk`. Ошибки ADB не роняют discovery.
+- **`fetch_screens`:** после чтения leases станция оставляет только Android TV (`adb connect` и `ro.build.characteristics` содержит `tv` или `mbx`). Токен `tv` → `device_kind=tv`, `mbx` → `mediabox`; значение уходит в `command_results` и кэшируется для telemetry (не на каждом tick). Роутер и прочие DHCP-клиенты в список экранов и на хаб не попадают. Найденный ТВ, чей IP ещё не записан в `/etc/dnsmasq.static`, дописывается туда строкой `mac,ip`. На оставшихся ТВ — `pm path`; если пакета нет или `/api/health` вернул не `1.1.11` — `adb install -r` с локального `voxel_apk`. Ошибки ADB не роняют discovery.
 
 ### 2.6. NTP-клиент (chrony или systemd-timesyncd)
 
@@ -178,7 +178,7 @@ FIFO (этап A): `{fifo_dir}/stream_{port}.ts`; запись из `air.Control
 
 **Всегда (оба пути):** Linux, `adb`, NTP, systemd unit, сеть до Hub и до ТВ, пользователь `mediateca`.
 
-**Production builtin:** `stream_backend: builtin`, writable `fifo_dir`, `deploy/voxel-debug.apk` в репо → `/home/voxel/apk/voxel-debug.apk` на мини-ПК, `broadcast_bind` достижим с ТВ. **`/home/stream/bin/broadcast` не нужен.**
+**Production builtin:** `stream_backend: builtin`, writable `fifo_dir`, `deploy/voxel-release-1.1.11.apk` в репо → `/home/voxel/apk/voxel-mediastream.apk` на мини-ПК, `broadcast_bind` достижим с ТВ. **`/home/stream/bin/broadcast` не нужен.**
 
 **Production legacy:** исполняемый `broadcast_bin` + те же FIFO/APK/bind.
 

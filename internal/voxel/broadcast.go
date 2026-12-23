@@ -91,12 +91,13 @@ func (p *osProcess) Running() bool {
 }
 
 type Manager struct {
-	Bin     string
-	FifoDir string
-	DataDir string
-	Bind    string // broadcast_bind; required for Builtin
-	Builtin bool   // in-process streamer instead of exec BroadcastBin
-	Runner  Runner
+	Bin            string
+	FifoDir        string
+	DataDir        string
+	Bind           string // broadcast_bind; required for Builtin
+	Builtin        bool   // in-process streamer instead of exec BroadcastBin
+	StreamBufferMs int    // client queue lag limit; 0 uses 1500
+	Runner         Runner
 
 	mu        sync.Mutex
 	procs     map[int]Process      // port → process (legacy voxel_bin)
@@ -105,6 +106,14 @@ type Manager struct {
 
 func (m *Manager) FifoPath(port int) string {
 	return filepath.Join(m.FifoDir, fmt.Sprintf("stream_%d.ts", port))
+}
+
+func (m *Manager) streamBuffer() time.Duration {
+	ms := m.StreamBufferMs
+	if ms <= 0 {
+		ms = 1500
+	}
+	return time.Duration(ms) * time.Millisecond
 }
 
 func (m *Manager) Ensure(ctx context.Context, port int) error {
@@ -131,7 +140,7 @@ func (m *Manager) ensureBuiltin(ctx context.Context, port int) error {
 		return fmt.Errorf("broadcast_bind is required for builtin streamer")
 	}
 	fifo := m.FifoPath(port)
-	p, err := stream.Start(ctx, m.Bind, port, fifo)
+	p, err := stream.Start(ctx, m.Bind, port, fifo, m.streamBuffer())
 	if err != nil {
 		return err
 	}

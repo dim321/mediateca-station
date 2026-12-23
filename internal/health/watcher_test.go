@@ -11,10 +11,11 @@ import (
 
 type fakeClient struct {
 	restarts atomic.Int32
+	url      string
 }
 
 func (f *fakeClient) Status(context.Context) (TvStatus, error) {
-	return TvStatus{Playing: false}, nil
+	return TvStatus{Playing: false, URL: f.url}, nil
 }
 
 func (f *fakeClient) RestartStream(context.Context) error {
@@ -112,6 +113,32 @@ func TestApplyTVMonitorDisablesRestart(t *testing.T) {
 	w.tick(context.Background(), []int{7})
 	if client.restarts.Load() != 0 {
 		t.Fatalf("restarts=%d want 0", client.restarts.Load())
+	}
+}
+
+func TestWatcherReconnectGrace(t *testing.T) {
+	client := &fakeClient{url: "http://192.168.33.1:8091/"}
+	now := time.Now()
+	w := &Watcher{
+		AutoRestart:     true,
+		OnAir:           func(int) bool { return true },
+		StartedRecently: func(int) bool { return false },
+		Client:          func(int) ScreenClient { return client },
+		Now:             func() time.Time { return now },
+	}
+	w.tick(context.Background(), []int{7})
+	if client.restarts.Load() != 0 {
+		t.Fatalf("restarts=%d want 0 during grace", client.restarts.Load())
+	}
+	now = now.Add(2 * time.Second)
+	w.tick(context.Background(), []int{7})
+	if client.restarts.Load() != 0 {
+		t.Fatalf("restarts=%d want 0 after 2s", client.restarts.Load())
+	}
+	now = now.Add(4 * time.Second)
+	w.tick(context.Background(), []int{7})
+	if client.restarts.Load() != 1 {
+		t.Fatalf("restarts=%d want 1 after grace", client.restarts.Load())
 	}
 }
 
