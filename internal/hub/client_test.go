@@ -57,10 +57,12 @@ func TestFetchConfigReadsScreenWiring(t *testing.T) {
 
 func TestFetchPackageStoresHeaderETagAnd304(t *testing.T) {
 	var sawNoneMatch string
+	var sawAuth string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api/agent/v3/package" {
 			t.Errorf("path %s", r.URL.Path)
 		}
+		sawAuth = r.Header.Get("Authorization")
 		sawNoneMatch = r.Header.Get("If-None-Match")
 		if sawNoneMatch == `"abc"` {
 			w.WriteHeader(http.StatusNotModified)
@@ -90,6 +92,9 @@ func TestFetchPackageStoresHeaderETagAnd304(t *testing.T) {
 	}
 	if sawNoneMatch != `"abc"` {
 		t.Fatalf("If-None-Match %q", sawNoneMatch)
+	}
+	if sawAuth != "Bearer tok" {
+		t.Fatalf("Authorization %q", sawAuth)
 	}
 }
 
