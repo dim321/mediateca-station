@@ -313,10 +313,10 @@ func (c *Controller) feedUntilDone(ctx context.Context, feed *feeder.Feeder, pat
 	if ctx.Err() != nil {
 		return
 	}
-	c.idleJoinable(ctx, feed, ch)
+	c.idleJoinable(ctx, ch)
 }
 
-func (c *Controller) idleJoinable(ctx context.Context, feed *feeder.Feeder, ch *channel) {
+func (c *Controller) idleJoinable(ctx context.Context, ch *channel) {
 	ticker := time.NewTicker(40 * time.Millisecond)
 	defer ticker.Stop()
 	for {
@@ -353,16 +353,10 @@ func patchIdleGOP(gop []byte, tl *feeder.Timeline) []byte {
 	if ok {
 		delta = tl.NextPTS - first
 	}
-	var last int64
-	have := false
 	for i := 0; i+mpegts.PacketSize <= len(out); i += mpegts.PacketSize {
 		tl.Patcher.PatchPacket(out[i:i+mpegts.PacketSize], delta)
-		if pts, found := packetPTS(out[i : i+mpegts.PacketSize]); found {
-			last = pts
-			have = true
-		}
 	}
-	if have {
+	if last, found := mpegts.MaxPTS(out); found {
 		tl.NextPTS = last + 3600
 	}
 	return out
@@ -370,21 +364,18 @@ func patchIdleGOP(gop []byte, tl *feeder.Timeline) []byte {
 
 func firstPTS(data []byte) (int64, bool) {
 	for i := 0; i+mpegts.PacketSize <= len(data); i += mpegts.PacketSize {
-		if pts, ok := packetPTS(data[i : i+mpegts.PacketSize]); ok {
+		if pts, ok := mpegts.MaxPTS(data[i : i+mpegts.PacketSize]); ok {
 			return pts, true
 		}
 	}
 	return 0, false
 }
 
-func packetPTS(pkt []byte) (int64, bool) {
-	return mpegts.MaxPTS(pkt)
-}
-
 type gopTap struct {
 	dst io.Writer
 	ch  *channel
 	mu  *sync.Mutex
+	hdr mpegts.HeaderCache
 }
 
 func (t *gopTap) Write(p []byte) (int, error) {
@@ -396,8 +387,7 @@ func (t *gopTap) Write(p []byte) (int, error) {
 }
 
 func (t *gopTap) capture(p []byte) {
-	var hdr mpegts.HeaderCache
-	info := hdr.Analyze(p)
+	info := t.hdr.Analyze(p)
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if info.KeyStart >= 0 {

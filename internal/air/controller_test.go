@@ -1,6 +1,7 @@
 package air
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -11,6 +12,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"mediateca-station/internal/mpegts"
 )
 
 type memTV struct {
@@ -132,7 +135,7 @@ func TestControllerSameMediaReplayAfterEOFRefeeds(t *testing.T) {
 	}
 	_ = pipeW.Close()
 	out := <-got
-	if n := bytesCount(out, []byte{0xB2, 0x21}); n < 1 {
+	if n := bytes.Count(out, []byte{0xB2, 0x21}); n < 1 {
 		t.Fatalf("replay marker copies=%d want file reopen after EOF", n)
 	}
 }
@@ -220,7 +223,7 @@ func TestControllerSameMediaHoldThenReopenDuringTail(t *testing.T) {
 	}
 	_ = pipeW.Close()
 	out := <-got
-	if n := bytesCount(out, []byte{0xC3, 0x80}); n < 1 {
+	if n := bytes.Count(out, []byte{0xC3, 0x80}); n < 1 {
 		t.Fatalf("rewritten first packet copies=%d want reopen after EOF", n)
 	}
 }
@@ -266,18 +269,17 @@ func TestControllerDifferentMediaWaitsForEOF(t *testing.T) {
 	out := <-got
 	lastFirst := []byte{0xC3, 0x07}
 	secondMark := []byte{0xB2, 0x20}
-	if bytesCount(out, lastFirst) < 1 {
+	if bytes.Count(out, lastFirst) < 1 {
 		t.Fatal("first file was cut before EOF")
 	}
-	if bytesCount(out, secondMark) < 1 {
+	if bytes.Count(out, secondMark) < 1 {
 		t.Fatal("second file did not start after EOF")
 	}
-	firstEnd := indexOf(out, lastFirst)
-	secondAt := indexOf(out, secondMark)
+	firstEnd := bytes.Index(out, lastFirst)
+	secondAt := bytes.Index(out, secondMark)
 	if firstEnd < 0 || secondAt < 0 || secondAt < firstEnd {
 		t.Fatalf("switch order firstEnd=%d secondAt=%d", firstEnd, secondAt)
 	}
-	_ = second
 }
 
 func TestControllerIdleAfterEOFKeepsVideoPackets(t *testing.T) {
@@ -312,8 +314,7 @@ func TestControllerIdleAfterEOFKeepsVideoPackets(t *testing.T) {
 	out := <-got
 	video := 0
 	for i := 0; i+188 <= len(out); i += 188 {
-		pid := (uint16(out[i+1]&0x1f) << 8) | uint16(out[i+2])
-		if pid != 0x1FFF {
+		if mpegts.PID(out[i:i+188]) != 0x1FFF {
 			video++
 		}
 	}
@@ -351,30 +352,10 @@ func TestControllerLastViewerStopCancelsFeed(t *testing.T) {
 	}
 }
 
-func indexOf(haystack, needle []byte) int {
-	for i := 0; i+len(needle) <= len(haystack); i++ {
-		ok := true
-		for j := range needle {
-			if haystack[i+j] != needle[j] {
-				ok = false
-				break
-			}
-		}
-		if ok {
-			return i
-		}
-	}
-	return -1
-}
-
 func bytesRepeatTS(n int) []byte {
-	out := make([]byte, 0, 188*n)
-	for i := 0; i < n; i++ {
-		pkt := make([]byte, 188)
-		pkt[0] = 0x47
-		out = append(out, pkt...)
-	}
-	return out
+	pkt := make([]byte, 188)
+	pkt[0] = 0x47
+	return bytes.Repeat(pkt, n)
 }
 
 func uniqueVideoPacket() []byte {
@@ -388,27 +369,6 @@ func uniqueVideoPacket() []byte {
 	pkt[20] = 0xB2
 	pkt[21] = 0x20
 	return pkt
-}
-
-func bytesCount(haystack, needle []byte) int {
-	if len(needle) == 0 {
-		return 0
-	}
-	n := 0
-	for i := 0; i+len(needle) <= len(haystack); i++ {
-		ok := true
-		for j := range needle {
-			if haystack[i+j] != needle[j] {
-				ok = false
-				break
-			}
-		}
-		if ok {
-			n++
-			i += len(needle) - 1
-		}
-	}
-	return n
 }
 
 func TestControllerStartFeedsAndStartsTV(t *testing.T) {

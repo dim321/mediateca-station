@@ -69,10 +69,7 @@ func ParseEntryDuration(startsAt *string, durationSeconds int, durationMs *int, 
 	}
 	parsed, err := time.Parse(time.RFC3339, *startsAt)
 	if err != nil {
-		parsed, err = time.Parse(time.RFC3339Nano, *startsAt)
-		if err != nil {
-			return Entry{}, fmt.Errorf("ignored_entry")
-		}
+		return Entry{}, fmt.Errorf("ignored_entry")
 	}
 	return Entry{
 		Position:    position,
@@ -131,7 +128,6 @@ func WakeAt(now time.Time, late time.Duration, screenID int, entries []Entry, pl
 			wake = soon
 		}
 		_ = ready
-		_ = late
 	}
 	return wake
 }
