@@ -109,6 +109,7 @@ func (f *fakeHub) UploadArtifact(context.Context, string, io.Reader, string) err
 }
 
 type fakePlayer struct {
+	mu     sync.Mutex
 	starts int
 	stops  int
 	err    error
@@ -116,14 +117,24 @@ type fakePlayer struct {
 }
 
 func (f *fakePlayer) Start(_ context.Context, _, mediaURL, _ string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.starts++
 	f.urls = append(f.urls, mediaURL)
 	return f.err
 }
 
 func (f *fakePlayer) Stop(context.Context, string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.stops++
 	return nil
+}
+
+func (f *fakePlayer) startCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.starts
 }
 
 type fakeAir struct {
@@ -1358,10 +1369,10 @@ func TestLoopPackageFetchPastLateThresholdStartsCovering(t *testing.T) {
 	go func() { done <- a.loop(ctx) }()
 
 	deadline := time.Now().Add(1500 * time.Millisecond)
-	for p.starts == 0 && time.Now().Before(deadline) {
+	for p.startCount() == 0 && time.Now().Before(deadline) {
 		time.Sleep(20 * time.Millisecond)
 	}
-	started := p.starts
+	started := p.startCount()
 	close(hold)
 	cancel()
 	<-done
@@ -1394,10 +1405,10 @@ func TestLoopConfigFetchPastLateThresholdStartsCovering(t *testing.T) {
 	go func() { done <- a.loop(ctx) }()
 
 	deadline := time.Now().Add(1500 * time.Millisecond)
-	for p.starts == 0 && time.Now().Before(deadline) {
+	for p.startCount() == 0 && time.Now().Before(deadline) {
 		time.Sleep(20 * time.Millisecond)
 	}
-	started := p.starts
+	started := p.startCount()
 	close(hold)
 	cancel()
 	<-done
