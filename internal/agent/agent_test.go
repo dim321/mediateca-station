@@ -37,6 +37,7 @@ type fakeHub struct {
 	posts   []int
 	post    int
 	cfgHold <-chan struct{}
+	pkgHold <-chan struct{}
 
 	commands       []hub.Command
 	fetchCmdErr    error
@@ -56,6 +57,9 @@ func (f *fakeHub) FetchConfig(context.Context) (hub.Config, error) {
 }
 
 func (f *fakeHub) FetchPackage(context.Context, string) (hub.Package, bool, error) {
+	if f.pkgHold != nil {
+		<-f.pkgHold
+	}
 	return f.pkg, f.notMod, f.pkgErr
 }
 
@@ -1275,6 +1279,39 @@ func TestPollCommands401PausesReporting(t *testing.T) {
 	}
 	if len(h.posts) != 0 {
 		t.Fatalf("drain ran while paused posts=%d", len(h.posts))
+	}
+}
+
+func TestLoopPackageFetchPastLateThresholdSkipsCovering(t *testing.T) {
+	dir := t.TempDir()
+	seedReady(t, dir, 19, "/clip.ts")
+	start := time.Now().UTC().Truncate(time.Second)
+	hold := make(chan struct{})
+	h := &fakeHub{
+		cfg:     hub.Config{Screens: []hub.Screen{{ID: 7, ADBSerial: "192.168.1.21:5555"}}},
+		pkg:     pkgAt(start, 19, []int{7}),
+		pkgHold: hold,
+	}
+	p := &fakePlayer{}
+	cfg := testCfg(dir)
+	cfg.PollInterval = time.Hour
+	a, buf := newTestAgent(t, cfg, h, p)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- a.loop(ctx) }()
+
+	time.Sleep(3 * time.Second)
+	close(hold)
+	time.Sleep(200 * time.Millisecond)
+	cancel()
+	<-done
+	if p.starts != 0 {
+		t.Fatalf("starts=%d want 0; delayed package fetch currently skips covering log=%s", p.starts, buf.String())
+	}
+	if !strings.Contains(buf.String(), "skip") || !strings.Contains(buf.String(), "late") {
+		t.Fatalf("covering was not skipped after delayed package fetch; log=%s", buf.String())
 	}
 }
 

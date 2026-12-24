@@ -37,6 +37,139 @@ func (m *memTV) Stop(ctx context.Context) error {
 	return nil
 }
 
+func TestControllerSameStartWhileFeedingKeepsOneWriter(t *testing.T) {
+	dir := t.TempDir()
+	media := filepath.Join(dir, "19")
+	if err := os.WriteFile(media, bytesRepeatTS(8), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var openCalls atomic.Int32
+	r, pipeW, _ := os.Pipe()
+	go io.Copy(io.Discard, r)
+	tv := &memTV{}
+	c := &Controller{
+		OpenWriter: func(port int) (io.WriteCloser, error) {
+			openCalls.Add(1)
+			return pipeW, nil
+		},
+		NewTV:     func(serial string) TV { return tv },
+		MediaPath: func(id int) string { return media },
+		StreamURL: func(screenID int) string { return "http://192.168.33.1:8091/" },
+		Pace:      "max",
+		ChunkSize: 18800,
+	}
+	ctx := context.Background()
+	req := StartReq{
+		ScreenID: 7, Serial: "192.168.33.182:5555", Port: 8091,
+		MediaID: 19, Duration: time.Second,
+	}
+	if err := c.Start(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Start(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	tv.mu.Lock()
+	urls := len(tv.urls)
+	tv.mu.Unlock()
+	if openCalls.Load() != 1 {
+		t.Fatalf("OpenWriter calls=%d want 1", openCalls.Load())
+	}
+	if urls != 1 {
+		t.Fatalf("StartStream calls=%d want 1", urls)
+	}
+	if err := c.Stop(ctx, req.Serial, req.ScreenID); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestControllerSameMediaReplayAfterEOFDoesNotRefeed(t *testing.T) {
+	dir := t.TempDir()
+	media := filepath.Join(dir, "133")
+	payload := uniqueVideoPacket()
+	if err := os.WriteFile(media, payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r, pipeW, _ := os.Pipe()
+	got := make(chan []byte, 1)
+	go func() {
+		b, _ := io.ReadAll(r)
+		got <- b
+	}()
+	tv := &memTV{}
+	c := &Controller{
+		OpenWriter: func(port int) (io.WriteCloser, error) { return pipeW, nil },
+		NewTV:      func(serial string) TV { return tv },
+		MediaPath:  func(id int) string { return media },
+		StreamURL:  func(screenID int) string { return "http://192.168.33.1:8091/" },
+		Pace:       "max",
+		ChunkSize:  188,
+	}
+	ctx := context.Background()
+	req := StartReq{
+		ScreenID: 33, Serial: "192.168.33.100:5555", Port: 8091,
+		MediaID: 133, Duration: 50 * time.Millisecond,
+	}
+	if err := c.Start(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if err := c.Start(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if err := c.Stop(ctx, req.Serial, req.ScreenID); err != nil {
+		t.Fatal(err)
+	}
+	_ = pipeW.Close()
+	out := <-got
+	if n := bytesCount(out, payload); n != 1 {
+		t.Fatalf("file payload copies=%d want 1 (current same-media replay stall)", n)
+	}
+}
+
+func bytesRepeatTS(n int) []byte {
+	out := make([]byte, 0, 188*n)
+	for i := 0; i < n; i++ {
+		pkt := make([]byte, 188)
+		pkt[0] = 0x47
+		out = append(out, pkt...)
+	}
+	return out
+}
+
+func uniqueVideoPacket() []byte {
+	pkt := make([]byte, 188)
+	pkt[0] = 0x47
+	pkt[1] = 0x41
+	pkt[2] = 0x00
+	pkt[3] = 0x10
+	pkt[4] = 0x51
+	pkt[5] = 0xA5
+	return pkt
+}
+
+func bytesCount(haystack, needle []byte) int {
+	if len(needle) == 0 {
+		return 0
+	}
+	n := 0
+	for i := 0; i+len(needle) <= len(haystack); i++ {
+		ok := true
+		for j := range needle {
+			if haystack[i+j] != needle[j] {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			n++
+			i += len(needle) - 1
+		}
+	}
+	return n
+}
+
 func TestControllerStartFeedsAndStartsTV(t *testing.T) {
 	dir := t.TempDir()
 	media := filepath.Join(dir, "19")
