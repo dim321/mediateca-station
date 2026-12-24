@@ -1122,6 +1122,7 @@ func (a *Agent) apply(ctx context.Context, serial string, cmd schedule.Command) 
 				MediaID:     cmd.Entry.Media.ID,
 				Duration:    cmd.Entry.Duration,
 				Orientation: a.screenOrientation(cmd.ScreenID),
+				CoverKey:    schedule.EntryKey(cmd.ScreenID, cmd.Entry).String(),
 			}); err != nil {
 				a.log.Error("air start failed", "screen_id", cmd.ScreenID, "media_id", cmd.Entry.Media.ID, "err", err.Error())
 				_ = a.air.Stop(ctx, serial, cmd.ScreenID)
