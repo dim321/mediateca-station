@@ -73,6 +73,7 @@ type Agent struct {
 	hubRaw            []byte
 	pkg               *hub.Package
 	etag              string
+	pkgSource         string
 	pending           *hub.Package
 	pendingETag       string
 	onScreen          map[int]schedule.Key
@@ -458,6 +459,9 @@ func (a *Agent) currentPending() *hub.Package {
 func (a *Agent) fetchETag() string {
 	a.stateMu.RLock()
 	defer a.stateMu.RUnlock()
+	if a.pkgSource != "v3" {
+		return ""
+	}
 	if a.pendingETag != "" {
 		return a.pendingETag
 	}
@@ -518,6 +522,14 @@ func (a *Agent) poll(ctx context.Context) {
 		_ = a.storeConfig(*cfgOK)
 	}
 	if notMod {
+		if !a.hasV3Source() {
+			a.log.Error("hub package", "err", "v3 304 before first accepted package")
+			a.afterPoll(ctx)
+			if a.currentPackage() != nil || a.currentPending() != nil {
+				a.kickCache(ctx)
+			}
+			return
+		}
 		a.setReportPaused(false)
 		a.log.Info("poll", "result", "not_modified")
 		// Package body unchanged, but a prior download may have failed
@@ -541,8 +553,14 @@ func (a *Agent) poll(ctx context.Context) {
 }
 
 func (a *Agent) acceptPackage(pkg hub.Package) error {
+	if !packageJoinOK(pkg) {
+		return fmt.Errorf("package join incomplete")
+	}
 	if a.packageMediaReady(pkg) {
 		if err := a.promotePackage(pkg); err != nil {
+			return err
+		}
+		if err := a.markV3Source(); err != nil {
 			return err
 		}
 		a.log.Info("poll", "result", "package")
@@ -551,7 +569,35 @@ func (a *Agent) acceptPackage(pkg hub.Package) error {
 	if err := a.storePending(pkg); err != nil {
 		return err
 	}
+	if err := a.markV3Source(); err != nil {
+		return err
+	}
 	a.log.Info("poll", "result", "package_pending")
+	return nil
+}
+
+func packageJoinOK(pkg hub.Package) bool {
+	for _, entry := range pkg.Entries {
+		if entry.Media.ID == 0 || entry.Media.URL == "" || entry.Media.MimeType == "" {
+			return false
+		}
+	}
+	return true
+}
+
+func (a *Agent) hasV3Source() bool {
+	a.stateMu.RLock()
+	defer a.stateMu.RUnlock()
+	return a.pkgSource == "v3"
+}
+
+func (a *Agent) markV3Source() error {
+	if err := fsutil.WriteAtomic(filepath.Join(a.cfg.DataDir, "package.source"), []byte("v3\n")); err != nil {
+		return err
+	}
+	a.stateMu.Lock()
+	a.pkgSource = "v3"
+	a.stateMu.Unlock()
 	return nil
 }
 
@@ -1558,9 +1604,12 @@ func (a *Agent) loadDisk() {
 			a.hubRaw = raw
 		}
 	}
+	if raw, err := os.ReadFile(filepath.Join(a.cfg.DataDir, "package.source")); err == nil {
+		a.pkgSource = strings.TrimSpace(string(raw))
+	}
 	if raw, err := os.ReadFile(filepath.Join(a.cfg.DataDir, "package.json")); err == nil {
 		var pkg hub.Package
-		if json.Unmarshal(raw, &pkg) == nil {
+		if json.Unmarshal(raw, &pkg) == nil && packageJoinOK(pkg) {
 			a.pkg = &pkg
 		}
 	}
@@ -1572,7 +1621,7 @@ func (a *Agent) loadDisk() {
 	}
 	if raw, err := os.ReadFile(filepath.Join(a.cfg.DataDir, "package.pending.json")); err == nil {
 		var pkg hub.Package
-		if json.Unmarshal(raw, &pkg) == nil {
+		if json.Unmarshal(raw, &pkg) == nil && packageJoinOK(pkg) {
 			a.pending = &pkg
 		}
 	}
