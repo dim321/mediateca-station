@@ -29,15 +29,17 @@ import (
 type fakeHub struct {
 	mu sync.Mutex
 
-	cfg     hub.Config
-	pkg     hub.Package
-	cfgErr  error
-	pkgErr  error
-	notMod  bool
-	posts   []int
-	post    int
-	cfgHold <-chan struct{}
-	pkgHold <-chan struct{}
+	cfg         hub.Config
+	pkg         hub.Package
+	cfgErr      error
+	pkgErr      error
+	notMod      bool
+	posts       []int
+	postedMedia []int
+	post        int
+	cfgHold     <-chan struct{}
+	pkgHold     <-chan struct{}
+	postHold    func()
 
 	commands       []hub.Command
 	fetchCmdErr    error
@@ -63,12 +65,25 @@ func (f *fakeHub) FetchPackage(context.Context, string) (hub.Package, bool, erro
 	return f.pkg, f.notMod, f.pkgErr
 }
 
-func (f *fakeHub) PostPlayEvent(context.Context, int, int, time.Time) (int, string, error) {
+func (f *fakeHub) PostPlayEvent(_ context.Context, _, mediaID int, _ time.Time) (int, string, error) {
+	if f.postHold != nil {
+		f.postHold()
+	}
+	f.mu.Lock()
 	f.posts = append(f.posts, f.post)
-	if f.post == 0 {
+	f.postedMedia = append(f.postedMedia, mediaID)
+	post := f.post
+	f.mu.Unlock()
+	if post == 0 {
 		return 0, "", errors.New("dial")
 	}
-	return f.post, `{"error":"x"}`, nil
+	return post, `{"error":"x"}`, nil
+}
+
+func (f *fakeHub) playPosts() (statuses []int, media []int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]int(nil), f.posts...), append([]int(nil), f.postedMedia...)
 }
 
 func (f *fakeHub) PostTelemetry(_ context.Context, tel hub.Telemetry) error {
@@ -138,19 +153,70 @@ func (f *fakePlayer) startCount() int {
 }
 
 type fakeAir struct {
-	starts []air.StartReq
-	stops  int
-	err    error
+	mu        sync.Mutex
+	starts    []air.StartReq
+	stops     int
+	err       error
+	startHold func(req air.StartReq)
 }
 
 func (f *fakeAir) Start(_ context.Context, req air.StartReq) error {
+	if f.startHold != nil {
+		f.startHold(req)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.starts = append(f.starts, req)
 	return f.err
 }
 
 func (f *fakeAir) Stop(context.Context, string, int) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.stops++
 	return nil
+}
+
+func (f *fakeAir) recordedStarts() []air.StartReq {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]air.StartReq(nil), f.starts...)
+}
+
+func (f *fakeAir) startedScreen(screenID int) bool {
+	for _, req := range f.recordedStarts() {
+		if req.ScreenID == screenID {
+			return true
+		}
+	}
+	return false
+}
+
+type lockedBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (l *lockedBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *lockedBuffer) Bytes() []byte {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]byte(nil), l.b.Bytes()...)
+}
+
+func (l *lockedBuffer) String() string {
+	return string(l.Bytes())
+}
+
+func (l *lockedBuffer) Reset() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.b.Reset()
 }
 
 func testCfg(dir string) config.File {
@@ -213,10 +279,10 @@ func pkgAt(start time.Time, mediaID int, screens []int) hub.Package {
 	}
 }
 
-func newTestAgent(t *testing.T, cfg config.File, h *fakeHub, p *fakePlayer) (*Agent, *bytes.Buffer) {
+func newTestAgent(t *testing.T, cfg config.File, h *fakeHub, p *fakePlayer) (*Agent, *lockedBuffer) {
 	t.Helper()
-	var buf bytes.Buffer
-	log := slog.New(slog.NewTextHandler(&buf, nil))
+	buf := &lockedBuffer{}
+	log := slog.New(slog.NewTextHandler(buf, nil))
 	a, err := newAgent(cfg, h, p, log)
 	if err != nil {
 		t.Fatal(err)
@@ -225,7 +291,7 @@ func newTestAgent(t *testing.T, cfg config.File, h *fakeHub, p *fakePlayer) (*Ag
 	a.pinStaticDHCP = func(string, string) error { return nil }
 	a.setOrientationFn = func(context.Context, string, string) error { return nil }
 	t.Cleanup(a.waitCacheIdle)
-	return a, &buf
+	return a, buf
 }
 
 func waitCache(t *testing.T, a *Agent) {
@@ -285,6 +351,130 @@ func TestTickJoinSecondScreenEnqueuesPlayEvent(t *testing.T) {
 	}
 	if !a.queue.Played("7:19:2026-09-02T02:00:00Z") || !a.queue.Played("8:19:2026-09-02T02:00:00Z") {
 		t.Fatal("join screen play event missing")
+	}
+}
+
+func TestPromotePackageWhileAirStartBlocks(t *testing.T) {
+	dir := t.TempDir()
+	start := time.Date(2026, 9, 2, 2, 0, 0, 0, time.UTC)
+	seedReady(t, dir, 19, "/clip.ts")
+	started := make(chan struct{})
+	release := make(chan struct{})
+	fa := &fakeAir{startHold: func(air.StartReq) {
+		select {
+		case <-started:
+		default:
+			close(started)
+		}
+		<-release
+	}}
+	a, _ := newTestAgent(t, voxelTestCfg(dir), &fakeHub{}, &fakePlayer{})
+	a.air = fa
+	a.now = func() time.Time { return start }
+	a.pkg = ptrPkg(pkgAt(start, 19, []int{7}))
+
+	tickDone := make(chan struct{})
+	go func() {
+		a.tick(context.Background())
+		close(tickDone)
+	}()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		close(release)
+		t.Fatal("air.Start did not block")
+	}
+
+	next := pkgAt(start, 19, []int{7})
+	next.HeaderETag = `"v2"`
+	promoteDone := make(chan error, 1)
+	go func() {
+		promoteDone <- a.promotePackage(next)
+	}()
+	select {
+	case err := <-promoteDone:
+		if err != nil {
+			close(release)
+			t.Fatal(err)
+		}
+	case <-time.After(500 * time.Millisecond):
+		close(release)
+		<-tickDone
+		t.Fatal("promotePackage waited for air.Start")
+	}
+	close(release)
+	select {
+	case <-tickDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("tick did not finish after Start release")
+	}
+}
+
+func TestTickBlockedStartDoesNotDelaySiblingScreen(t *testing.T) {
+	dir := t.TempDir()
+	start := time.Date(2026, 9, 2, 2, 0, 0, 0, time.UTC)
+	seedReady(t, dir, 19, "/clip.ts")
+	cfg := voxelTestCfg(dir)
+	cfg.Screens = append(cfg.Screens, config.Screen{ScreenID: 8, ADBSerial: "192.168.1.22:5555", StreamPort: 8092})
+
+	entered7 := make(chan struct{})
+	release7 := make(chan struct{})
+	var screen7Returned atomic.Bool
+	fa := &fakeAir{startHold: func(req air.StartReq) {
+		if req.ScreenID != 7 {
+			return
+		}
+		select {
+		case <-entered7:
+		default:
+			close(entered7)
+		}
+		<-release7
+		screen7Returned.Store(true)
+	}}
+	a, buf := newTestAgent(t, cfg, &fakeHub{}, &fakePlayer{})
+	a.air = fa
+	a.now = func() time.Time { return start }
+	a.pkg = ptrPkg(pkgAt(start, 19, []int{7, 8}))
+
+	tickDone := make(chan struct{})
+	go func() {
+		a.tick(context.Background())
+		close(tickDone)
+	}()
+	select {
+	case <-entered7:
+	case <-time.After(2 * time.Second):
+		close(release7)
+		t.Fatal("screen 7 Start did not block")
+	}
+
+	deadline := time.Now().Add(200 * time.Millisecond)
+	for !fa.startedScreen(8) && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !fa.startedScreen(8) {
+		close(release7)
+		<-tickDone
+		t.Fatalf("screen 8 Start did not occur while screen 7 was blocked log=%s", buf.String())
+	}
+	if screen7Returned.Load() {
+		close(release7)
+		<-tickDone
+		t.Fatal("screen 7 Start returned before screen 8 Start was recorded")
+	}
+	close(release7)
+	select {
+	case <-tickDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("tick did not finish after releasing screen 7")
+	}
+	starts := fa.recordedStarts()
+	if len(starts) != 2 {
+		t.Fatalf("air starts=%d log=%s", len(starts), buf.String())
+	}
+	if !a.queue.Played("7:19:2026-09-02T02:00:00Z") || !a.queue.Played("8:19:2026-09-02T02:00:00Z") {
+		t.Fatal("play event missing after blocked sibling start")
 	}
 }
 
@@ -964,6 +1154,83 @@ func TestReconcileDoesNotPruneMediaWithIgnoredStartsAt(t *testing.T) {
 	}
 	if hits.Load() != before {
 		t.Fatalf("ready media re-fetched after starts_at drop: hits %d→%d", before, hits.Load())
+	}
+}
+
+func TestConcurrentDrainPostsEachEventOnce(t *testing.T) {
+	dir := t.TempDir()
+	var started atomic.Int32
+	firstPost := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	h := &fakeHub{post: 201}
+	h.postHold = func() {
+		if started.Add(1) == 1 {
+			close(firstPost)
+			<-releaseFirst
+		}
+	}
+	a, _ := newTestAgent(t, testCfg(dir), h, &fakePlayer{})
+	first := report.Event{ScreenID: 7, MediaAssetID: 19, StartedAt: time.Date(2026, 9, 2, 2, 0, 1, 0, time.UTC)}
+	second := report.Event{ScreenID: 7, MediaAssetID: 20, StartedAt: time.Date(2026, 9, 2, 2, 0, 31, 0, time.UTC)}
+	if err := a.queue.Enqueue(first, "7:19:2026-09-02T02:00:01Z"); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.queue.Enqueue(second, "7:20:2026-09-02T02:00:31Z"); err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	for i := 0; i < 2; i++ {
+		go func() {
+			defer wg.Done()
+			a.drain(context.Background())
+		}()
+	}
+
+	select {
+	case <-firstPost:
+	case <-time.After(2 * time.Second):
+		t.Fatal("drain did not post the first event")
+	}
+	// Give a concurrent drain time to Peek/Post the same head while the
+	// first POST is still in flight. After drain is serialized this window
+	// simply expires and the second drain waits.
+	deadline := time.Now().Add(100 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		_, media := h.playPosts()
+		if len(media) > 0 {
+			break
+		}
+		if started.Load() > 1 {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	close(releaseFirst)
+
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("concurrent drain hung")
+	}
+
+	_, media := h.playPosts()
+	counts := map[int]int{}
+	for _, id := range media {
+		counts[id]++
+	}
+	if counts[19] != 1 || counts[20] != 1 || len(media) != 2 {
+		t.Fatalf("posted media %v, want each of 19 and 20 once", media)
+	}
+	_, ok, err := a.queue.Peek()
+	if err != nil || ok {
+		t.Fatalf("queue leftover ok=%v err=%v", ok, err)
 	}
 }
 

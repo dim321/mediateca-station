@@ -120,6 +120,7 @@ type Agent struct {
 	cacheNotify  chan struct{}
 	pollNotify   chan struct{}
 	pollWG       sync.WaitGroup
+	drainMu      sync.Mutex
 }
 
 const maxDoneCommands = 100
@@ -1094,12 +1095,17 @@ func screenReachable(ctx context.Context, adbSerial string) bool {
 }
 
 func (a *Agent) tick(ctx context.Context) {
+	type screenApply struct {
+		serial string
+		cmds   []schedule.Command
+	}
+
 	a.promoteMu.RLock()
-	defer a.promoteMu.RUnlock()
 	now := a.now()
 	entries := a.entries()
 	a.logMapping()
 	screenList := a.screens()
+	var jobs []screenApply
 	for _, screenID := range a.playable() {
 		serial, ok := serialForScreen(screenList, screenID)
 		if !ok {
@@ -1113,10 +1119,21 @@ func (a *Agent) tick(ctx context.Context) {
 			on = &key
 		}
 		cmds := schedule.Commands(now, a.cfg.LateThreshold, screenID, entries, a.queue.Played, a.cache.Ready, on)
-		for _, cmd := range cmds {
-			a.apply(ctx, serial, cmd)
-		}
+		jobs = append(jobs, screenApply{serial: serial, cmds: cmds})
 	}
+	a.promoteMu.RUnlock()
+
+	var wg sync.WaitGroup
+	for _, job := range jobs {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for _, cmd := range job.cmds {
+				a.apply(ctx, job.serial, cmd)
+			}
+		}()
+	}
+	wg.Wait()
 }
 
 func (a *Agent) apply(ctx context.Context, serial string, cmd schedule.Command) {
@@ -1204,6 +1221,8 @@ func (a *Agent) stopPlayback(ctx context.Context, serial string, screenID int) {
 }
 
 func (a *Agent) drain(ctx context.Context) {
+	a.drainMu.Lock()
+	defer a.drainMu.Unlock()
 	if a.isReportPaused() {
 		return
 	}

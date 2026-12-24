@@ -282,6 +282,49 @@ func TestControllerDifferentMediaWaitsForEOF(t *testing.T) {
 	}
 }
 
+func TestControllerIdleAfterLongClipKeepsKeyframe(t *testing.T) {
+	dir := t.TempDir()
+	const packets = 120
+	payload := pacedVideoFile(t, dir, "19", packets)
+	media := filepath.Join(dir, "19")
+	r, pipeW, _ := os.Pipe()
+	got := make(chan []byte, 1)
+	go func() {
+		b, _ := io.ReadAll(r)
+		got <- b
+	}()
+	tv := &memTV{}
+	c := &Controller{
+		OpenWriter: func(port int) (io.WriteCloser, error) { return pipeW, nil },
+		NewTV:      func(serial string) TV { return tv },
+		MediaPath:  func(id int) string { return media },
+		StreamURL:  func(screenID int) string { return "http://192.168.33.1:8091/" },
+		Pace:       "max",
+		ChunkSize:  18800,
+	}
+	ctx := context.Background()
+	req := StartReq{ScreenID: 7, Serial: "192.168.33.182:5555", Port: 8091, MediaID: 19, Duration: time.Second}
+	if err := c.Start(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(250 * time.Millisecond)
+	if err := c.Stop(ctx, req.Serial, req.ScreenID); err != nil {
+		t.Fatal(err)
+	}
+	_ = pipeW.Close()
+	out := <-got
+	fileEnd := joinNullPackets*mpegts.PacketSize + len(payload)
+	if len(out) <= fileEnd {
+		t.Fatalf("output len=%d want idle bytes after %d-packet clip", len(out), packets)
+	}
+	idle := out[fileEnd:]
+	var hdr mpegts.HeaderCache
+	info := hdr.Analyze(idle)
+	if info.KeyStart < 0 {
+		t.Fatal("post-EOF idle bytes missing keyframe")
+	}
+}
+
 func TestControllerIdleAfterEOFKeepsVideoPackets(t *testing.T) {
 	dir := t.TempDir()
 	_ = pacedVideoFile(t, dir, "19", 4)

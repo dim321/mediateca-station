@@ -17,7 +17,7 @@ const joinNullPackets = 100
 
 const defaultAirBufferMs = 1500
 
-const idleGOPPackets = 32
+const idleFloor = 40 * time.Millisecond
 
 type TV interface {
 	StartStream(ctx context.Context, url string, bufferMs int) error
@@ -317,27 +317,42 @@ func (c *Controller) feedUntilDone(ctx context.Context, feed *feeder.Feeder, pat
 }
 
 func (c *Controller) idleJoinable(ctx context.Context, ch *channel) {
-	ticker := time.NewTicker(40 * time.Millisecond)
-	defer ticker.Stop()
+	timer := time.NewTimer(idleFloor)
+	defer timer.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case <-timer.C:
 			c.mu.Lock()
 			gop := append([]byte(nil), ch.gop...)
 			tl := ch.timeline
 			w := ch.writer
 			c.mu.Unlock()
 			if len(gop) == 0 {
+				timer.Reset(idleFloor)
 				continue
 			}
 			out := patchIdleGOP(gop, tl)
 			if _, err := w.Write(out); err != nil {
 				return
 			}
+			timer.Reset(idleGOPInterval(gop))
 		}
 	}
+}
+
+func idleGOPInterval(gop []byte) time.Duration {
+	first, ok := firstPTS(gop)
+	last, found := mpegts.MaxPTS(gop)
+	if !ok || !found || last <= first {
+		return idleFloor
+	}
+	d := time.Duration(last-first) * time.Second / 90000
+	if d < idleFloor {
+		return idleFloor
+	}
+	return d
 }
 
 func patchIdleGOP(gop []byte, tl *feeder.Timeline) []byte {
@@ -400,10 +415,6 @@ func (t *gopTap) capture(p []byte) {
 		return
 	}
 	t.ch.gop = append(t.ch.gop, p...)
-	max := idleGOPPackets * mpegts.PacketSize
-	if len(t.ch.gop) > max {
-		t.ch.gop = append([]byte{}, t.ch.gop[len(t.ch.gop)-max:]...)
-	}
 }
 
 func (c *Controller) Stop(ctx context.Context, serial string, screenID int) error {
