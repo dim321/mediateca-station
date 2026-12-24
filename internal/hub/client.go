@@ -166,6 +166,10 @@ type Media struct {
 	MimeType string `json:"mime_type"`
 }
 
+func (m Media) Complete() bool {
+	return m.ID != 0 && m.URL != "" && m.MimeType != ""
+}
+
 type Entry struct {
 	ForDate              string  `json:"for_date"`
 	BroadcastDayStartsAt string  `json:"broadcast_day_starts_at"`
@@ -191,25 +195,11 @@ type Package struct {
 	HeaderETag  string           `json:"-"`
 }
 
-type catalogItem struct {
-	ID       int    `json:"id"`
-	URL      string `json:"url"`
-	MimeType string `json:"mime_type"`
-}
-
 type compactEntry struct {
-	ForDate              string  `json:"for_date"`
-	BroadcastDayStartsAt string  `json:"broadcast_day_starts_at"`
-	Position             int     `json:"position"`
-	OffsetSeconds        int     `json:"offset_seconds"`
-	StartsAt             *string `json:"starts_at"`
-	DurationSeconds      int     `json:"duration_seconds"`
-	DurationMs           *int    `json:"duration_ms,omitempty"`
-	OffsetMs             *int    `json:"offset_ms,omitempty"`
-	SourceKind           string  `json:"source_kind"`
-	MediaPlanID          *int    `json:"media_plan_id"`
-	ScreenIDs            []int   `json:"screen_ids"`
-	MediaID              int     `json:"media_id"`
+	Entry
+	// Shadows Entry.Media: v3 joins by media_id and ignores any inline media.
+	IgnoredMedia json.RawMessage `json:"media"`
+	MediaID      int             `json:"media_id"`
 }
 
 type v3Package struct {
@@ -217,7 +207,7 @@ type v3Package struct {
 	ETag        string         `json:"etag"`
 	GeneratedAt string         `json:"generated_at"`
 	ValidUntil  string         `json:"valid_until"`
-	Catalog     *[]catalogItem `json:"catalog"`
+	Catalog     []Media        `json:"catalog"`
 	Entries     []compactEntry `json:"entries"`
 }
 
@@ -328,12 +318,12 @@ func joinV3Package(raw v3Package) (Package, error) {
 		return Package{}, fmt.Errorf("hub package: missing catalog")
 	}
 
-	byID := make(map[int]Media, len(*raw.Catalog))
-	for _, row := range *raw.Catalog {
-		if row.ID == 0 || row.URL == "" || row.MimeType == "" {
+	byID := make(map[int]Media, len(raw.Catalog))
+	for _, row := range raw.Catalog {
+		if !row.Complete() {
 			return Package{}, fmt.Errorf("hub package: catalog row %d missing id, url, or mime_type", row.ID)
 		}
-		byID[row.ID] = Media{ID: row.ID, URL: row.URL, MimeType: row.MimeType}
+		byID[row.ID] = row
 	}
 
 	entries := make([]Entry, 0, len(raw.Entries))
@@ -342,20 +332,9 @@ func joinV3Package(raw v3Package) (Package, error) {
 		if !ok {
 			return Package{}, fmt.Errorf("hub package: media_id %d missing from catalog", item.MediaID)
 		}
-		entries = append(entries, Entry{
-			ForDate:              item.ForDate,
-			BroadcastDayStartsAt: item.BroadcastDayStartsAt,
-			Position:             item.Position,
-			OffsetSeconds:        item.OffsetSeconds,
-			StartsAt:             item.StartsAt,
-			DurationSeconds:      item.DurationSeconds,
-			DurationMs:           item.DurationMs,
-			OffsetMs:             item.OffsetMs,
-			SourceKind:           item.SourceKind,
-			MediaPlanID:          item.MediaPlanID,
-			ScreenIDs:            item.ScreenIDs,
-			Media:                media,
-		})
+		entry := item.Entry
+		entry.Media = media
+		entries = append(entries, entry)
 	}
 
 	return Package{

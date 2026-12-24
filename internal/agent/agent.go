@@ -44,6 +44,8 @@ type Hub interface {
 	UploadArtifact(ctx context.Context, uploadURL string, r io.Reader, contentType string) error
 }
 
+const packageSourceV3 = "v3"
+
 type commandRunner interface {
 	Run(ctx context.Context, cmd hub.Command) hub.CommandResult
 }
@@ -73,7 +75,7 @@ type Agent struct {
 	hubRaw            []byte
 	pkg               *hub.Package
 	etag              string
-	pkgSource         string
+	v3Accepted        bool
 	pending           *hub.Package
 	pendingETag       string
 	onScreen          map[int]schedule.Key
@@ -459,7 +461,7 @@ func (a *Agent) currentPending() *hub.Package {
 func (a *Agent) fetchETag() string {
 	a.stateMu.RLock()
 	defer a.stateMu.RUnlock()
-	if a.pkgSource != "v3" {
+	if !a.v3Accepted {
 		return ""
 	}
 	if a.pendingETag != "" {
@@ -578,7 +580,7 @@ func (a *Agent) acceptPackage(pkg hub.Package) error {
 
 func packageJoinOK(pkg hub.Package) bool {
 	for _, entry := range pkg.Entries {
-		if entry.Media.ID == 0 || entry.Media.URL == "" || entry.Media.MimeType == "" {
+		if !entry.Media.Complete() {
 			return false
 		}
 	}
@@ -588,15 +590,15 @@ func packageJoinOK(pkg hub.Package) bool {
 func (a *Agent) hasV3Source() bool {
 	a.stateMu.RLock()
 	defer a.stateMu.RUnlock()
-	return a.pkgSource == "v3"
+	return a.v3Accepted
 }
 
 func (a *Agent) markV3Source() error {
-	if err := fsutil.WriteAtomic(filepath.Join(a.cfg.DataDir, "package.source"), []byte("v3\n")); err != nil {
+	if err := fsutil.WriteAtomic(filepath.Join(a.cfg.DataDir, "package.source"), []byte(packageSourceV3+"\n")); err != nil {
 		return err
 	}
 	a.stateMu.Lock()
-	a.pkgSource = "v3"
+	a.v3Accepted = true
 	a.stateMu.Unlock()
 	return nil
 }
@@ -1430,7 +1432,7 @@ func mediaItemsOf(pkg *hub.Package) []cache.Item {
 	var order []int
 	for _, raw := range pkg.Entries {
 		id, rawURL, mime := raw.Media.ID, raw.Media.URL, raw.Media.MimeType
-		if id == 0 || rawURL == "" || mime == "" {
+		if !raw.Media.Complete() {
 			continue
 		}
 		if _, ok := seen[id]; !ok {
@@ -1605,7 +1607,7 @@ func (a *Agent) loadDisk() {
 		}
 	}
 	if raw, err := os.ReadFile(filepath.Join(a.cfg.DataDir, "package.source")); err == nil {
-		a.pkgSource = strings.TrimSpace(string(raw))
+		a.v3Accepted = strings.TrimSpace(string(raw)) == packageSourceV3
 	}
 	if raw, err := os.ReadFile(filepath.Join(a.cfg.DataDir, "package.json")); err == nil {
 		var pkg hub.Package
