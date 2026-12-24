@@ -257,6 +257,59 @@ func TestTickVoxelPathUsesAir(t *testing.T) {
 	}
 }
 
+func TestTickJoinSecondScreenEnqueuesPlayEvent(t *testing.T) {
+	dir := t.TempDir()
+	start := time.Date(2026, 9, 2, 2, 0, 0, 0, time.UTC)
+	seedReady(t, dir, 19, "/clip.ts")
+	cfg := voxelTestCfg(dir)
+	cfg.Screens = append(cfg.Screens, config.Screen{ScreenID: 8, ADBSerial: "192.168.1.22:5555", StreamPort: 8091})
+	fa := &fakeAir{}
+	a, buf := newTestAgent(t, cfg, &fakeHub{}, &fakePlayer{})
+	a.air = fa
+	a.now = func() time.Time { return start }
+	a.pkg = ptrPkg(pkgAt(start, 19, []int{7, 8}))
+	a.tick(context.Background())
+	if len(fa.starts) != 2 {
+		t.Fatalf("air starts=%d log=%s", len(fa.starts), buf.String())
+	}
+	if !a.queue.Played("7:19:2026-09-02T02:00:00Z") || !a.queue.Played("8:19:2026-09-02T02:00:00Z") {
+		t.Fatal("join screen play event missing")
+	}
+}
+
+func TestTickSameMediaReopenEnqueuesNewStartsAt(t *testing.T) {
+	dir := t.TempDir()
+	start := time.Date(2026, 9, 2, 2, 0, 0, 0, time.UTC)
+	seedReady(t, dir, 19, "/clip.ts")
+	firstRaw := start.Format(time.RFC3339)
+	secondRaw := start.Add(10 * time.Second).Format(time.RFC3339)
+	pkg := hub.Package{
+		HeaderETag: `"v1"`,
+		Entries: []hub.Entry{
+			{Position: 1, StartsAt: &firstRaw, DurationSeconds: 10, ScreenIDs: []int{7}, Media: hub.Media{ID: 19, URL: "/clip.ts", MimeType: "video/mp2t"}},
+			{Position: 2, StartsAt: &secondRaw, DurationSeconds: 10, ScreenIDs: []int{7}, Media: hub.Media{ID: 19, URL: "/clip.ts", MimeType: "video/mp2t"}},
+		},
+	}
+	fa := &fakeAir{}
+	a, buf := newTestAgent(t, voxelTestCfg(dir), &fakeHub{}, &fakePlayer{})
+	a.air = fa
+	now := start
+	a.now = func() time.Time { return now }
+	a.pkg = ptrPkg(pkg)
+	a.tick(context.Background())
+	now = start.Add(10 * time.Second)
+	a.tick(context.Background())
+	if len(fa.starts) != 2 {
+		t.Fatalf("air starts=%d log=%s", len(fa.starts), buf.String())
+	}
+	if fa.starts[1].CoverKey != "7:19:"+secondRaw {
+		t.Fatalf("reopen cover=%q", fa.starts[1].CoverKey)
+	}
+	if !a.queue.Played("7:19:" + secondRaw) {
+		t.Fatal("reopen play event missing")
+	}
+}
+
 func TestTickHubWiringStartsAirWithoutYAMLScreens(t *testing.T) {
 	dir := t.TempDir()
 	start := time.Date(2026, 9, 2, 2, 0, 0, 0, time.UTC)
@@ -1282,14 +1335,16 @@ func TestPollCommands401PausesReporting(t *testing.T) {
 	}
 }
 
-func TestLoopPackageFetchPastLateThresholdSkipsCovering(t *testing.T) {
+func TestLoopPackageFetchPastLateThresholdStartsCovering(t *testing.T) {
 	dir := t.TempDir()
 	seedReady(t, dir, 19, "/clip.ts")
 	start := time.Now().UTC().Truncate(time.Second)
+	pkg := pkgAt(start, 19, []int{7})
+	writeDiskPackage(t, dir, pkg)
 	hold := make(chan struct{})
 	h := &fakeHub{
 		cfg:     hub.Config{Screens: []hub.Screen{{ID: 7, ADBSerial: "192.168.1.21:5555"}}},
-		pkg:     pkgAt(start, 19, []int{7}),
+		pkg:     pkg,
 		pkgHold: hold,
 	}
 	p := &fakePlayer{}
@@ -1302,16 +1357,52 @@ func TestLoopPackageFetchPastLateThresholdSkipsCovering(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- a.loop(ctx) }()
 
-	time.Sleep(3 * time.Second)
+	deadline := time.Now().Add(1500 * time.Millisecond)
+	for p.starts == 0 && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	started := p.starts
 	close(hold)
-	time.Sleep(200 * time.Millisecond)
 	cancel()
 	<-done
-	if p.starts != 0 {
-		t.Fatalf("starts=%d want 0; delayed package fetch currently skips covering log=%s", p.starts, buf.String())
+	if started != 1 {
+		t.Fatalf("starts=%d want 1 while package fetch is held log=%s", started, buf.String())
 	}
-	if !strings.Contains(buf.String(), "skip") || !strings.Contains(buf.String(), "late") {
-		t.Fatalf("covering was not skipped after delayed package fetch; log=%s", buf.String())
+}
+
+func TestLoopConfigFetchPastLateThresholdStartsCovering(t *testing.T) {
+	dir := t.TempDir()
+	seedReady(t, dir, 19, "/clip.ts")
+	start := time.Now().UTC().Truncate(time.Second)
+	pkg := pkgAt(start, 19, []int{7})
+	writeDiskPackage(t, dir, pkg)
+	hold := make(chan struct{})
+	h := &fakeHub{
+		cfg:     hub.Config{Screens: []hub.Screen{{ID: 7, ADBSerial: "192.168.1.21:5555"}}},
+		pkg:     pkg,
+		notMod:  true,
+		cfgHold: hold,
+	}
+	p := &fakePlayer{}
+	cfg := testCfg(dir)
+	cfg.PollInterval = time.Hour
+	a, buf := newTestAgent(t, cfg, h, p)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- a.loop(ctx) }()
+
+	deadline := time.Now().Add(1500 * time.Millisecond)
+	for p.starts == 0 && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	started := p.starts
+	close(hold)
+	cancel()
+	<-done
+	if started != 1 {
+		t.Fatalf("starts=%d want 1 while config fetch is held log=%s", started, buf.String())
 	}
 }
 

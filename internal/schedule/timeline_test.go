@@ -68,6 +68,28 @@ func TestSkipOneNanosecondPastThreshold(t *testing.T) {
 	}
 }
 
+func TestAbuttingCoveringHeldPastLateStillStarts(t *testing.T) {
+	start := time.Date(2026, 9, 2, 2, 0, 0, 0, time.UTC)
+	first := entry(start, 10*time.Second, 1, 7, 19)
+	second := entry(start.Add(10*time.Second), 10*time.Second, 2, 7, 20)
+	on := EntryKey(7, first)
+	played := func(key string) bool { return key == on.String() }
+	now := second.StartsAt.Add(2*time.Second + time.Nanosecond)
+	cmds := Commands(now, 2*time.Second, 7, []Entry{first, second}, played, alwaysReady, &on)
+	var started bool
+	for _, cmd := range cmds {
+		if cmd.Kind == KindSkip && cmd.Reason == "late" {
+			t.Fatalf("held abutting start skipped late: %+v", cmds)
+		}
+		if cmd.Kind == KindStart && cmd.Entry.Media.ID == 20 {
+			started = true
+		}
+	}
+	if !started {
+		t.Fatalf("held abutting covering did not start: %+v", cmds)
+	}
+}
+
 func TestMissingFileWaitsInsideWindowAndSkipsAfter(t *testing.T) {
 	start := time.Date(2026, 9, 2, 2, 0, 0, 0, time.UTC)
 	clip := entry(start, 30*time.Second, 1, 7, 19)
