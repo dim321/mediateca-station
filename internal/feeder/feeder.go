@@ -67,6 +67,8 @@ func (f *Feeder) FeedFileDuration(ctx context.Context, path string, dst io.Write
 	var delta int64
 	fileStart := int64(0)
 	span := duration
+	var lastPTS int64
+	havePTS := false
 	if tl != nil {
 		if tl.Patcher == nil {
 			tl.Patcher = mpegts.NewPatcher()
@@ -84,9 +86,6 @@ func (f *Feeder) FeedFileDuration(ctx context.Context, path string, dst io.Write
 					span = ptsDur
 				}
 			}
-		}
-		if span > 0 {
-			tl.NextPTS = fileStart + int64(span*90000/time.Second)
 		}
 	}
 
@@ -108,6 +107,10 @@ func (f *Feeder) FeedFileDuration(ctx context.Context, path string, dst io.Write
 					for i := 0; i < k; i += mpegts.PacketSize {
 						tl.Patcher.PatchPacket(out[i:i+mpegts.PacketSize], delta)
 					}
+					if pts, ok := mpegts.MaxPTS(out); ok {
+						lastPTS = pts
+						havePTS = true
+					}
 				}
 				if _, err := dst.Write(out); err != nil {
 					return err
@@ -122,6 +125,9 @@ func (f *Feeder) FeedFileDuration(ctx context.Context, path string, dst io.Write
 			}
 		}
 		if readErr == io.EOF {
+			if tl != nil && havePTS {
+				tl.NextPTS = lastPTS + 3600
+			}
 			return nil
 		}
 		if readErr != nil {
