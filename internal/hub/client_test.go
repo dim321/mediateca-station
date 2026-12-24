@@ -87,6 +87,36 @@ func TestFetchPackageStoresHeaderETagAnd304(t *testing.T) {
 	}
 }
 
+func TestFetchPackageDecodesOptionalTimingFields(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, `{"version":"ms","etag":"ms","entries":[{"position":1,"starts_at":"2026-09-02T02:00:00.040Z","duration_seconds":10,"duration_ms":10040,"offset_ms":40,"screen_ids":[7],"media":{"id":19,"url":"/clip.ts","mime_type":"video/mp2t"},"future_field":true}],"screen_map":{"7":[0]}}`)
+	}))
+	defer srv.Close()
+	pkg, _, err := New(srv.URL, "tok").FetchPackage(context.Background(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := pkg.Entries[0]
+	if got.DurationSeconds != 10 || got.DurationMs == nil || *got.DurationMs != 10040 || got.OffsetMs == nil || *got.OffsetMs != 40 {
+		t.Fatalf("%+v", got)
+	}
+}
+
+func TestFetchPackageIntegerTimingStillDecodes(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, `{"version":"int","etag":"int","entries":[{"position":1,"starts_at":"2026-09-02T02:00:00Z","duration_seconds":10,"screen_ids":[7],"media":{"id":19,"url":"/clip.ts","mime_type":"video/mp2t"}}]}`)
+	}))
+	defer srv.Close()
+	pkg, _, err := New(srv.URL, "tok").FetchPackage(context.Background(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := pkg.Entries[0]
+	if got.DurationSeconds != 10 || got.DurationMs != nil || got.OffsetMs != nil {
+		t.Fatalf("%+v", got)
+	}
+}
+
 func TestUnauthorized(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusUnauthorized)

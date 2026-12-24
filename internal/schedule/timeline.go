@@ -54,18 +54,31 @@ type PlayedFunc func(key string) bool
 type ReadyFunc func(mediaID int, url string) bool
 
 func ParseEntry(startsAt *string, durationSeconds int, screenIDs []int, mediaID int, rawURL, mime string, position int) (Entry, error) {
-	if startsAt == nil || *startsAt == "" || durationSeconds <= 0 || mediaID == 0 || rawURL == "" || mime == "" {
+	return ParseEntryDuration(startsAt, durationSeconds, nil, screenIDs, mediaID, rawURL, mime, position)
+}
+
+func ParseEntryDuration(startsAt *string, durationSeconds int, durationMs *int, screenIDs []int, mediaID int, rawURL, mime string, position int) (Entry, error) {
+	if startsAt == nil || *startsAt == "" || mediaID == 0 || rawURL == "" || mime == "" {
+		return Entry{}, fmt.Errorf("ignored_entry")
+	}
+	duration := time.Duration(durationSeconds) * time.Second
+	if durationMs != nil && *durationMs > 0 {
+		duration = time.Duration(*durationMs) * time.Millisecond
+	} else if durationSeconds <= 0 {
 		return Entry{}, fmt.Errorf("ignored_entry")
 	}
 	parsed, err := time.Parse(time.RFC3339, *startsAt)
 	if err != nil {
-		return Entry{}, fmt.Errorf("ignored_entry")
+		parsed, err = time.Parse(time.RFC3339Nano, *startsAt)
+		if err != nil {
+			return Entry{}, fmt.Errorf("ignored_entry")
+		}
 	}
 	return Entry{
 		Position:    position,
 		StartsAt:    parsed,
 		StartsAtRaw: *startsAt,
-		Duration:    time.Duration(durationSeconds) * time.Second,
+		Duration:    duration,
 		ScreenIDs:   append([]int(nil), screenIDs...),
 		Media:       Media{ID: mediaID, URL: rawURL, MimeType: mime},
 	}, nil

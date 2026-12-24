@@ -46,6 +46,28 @@ func TestParseEntryRejectsIncomplete(t *testing.T) {
 	}
 }
 
+func TestParseEntryUsesDurationMsWhenPresent(t *testing.T) {
+	raw := "2026-09-02T02:00:00.040Z"
+	ms := 10040
+	got, err := ParseEntryDuration(&raw, 10, &ms, []int{7}, 19, "/clip", "video/mp2t", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Duration != 10040*time.Millisecond {
+		t.Fatalf("duration=%s", got.Duration)
+	}
+	if got.StartsAtRaw != raw {
+		t.Fatalf("starts_at key %q", got.StartsAtRaw)
+	}
+	end := got.StartsAt.Add(got.Duration)
+	if coveringEntry([]Entry{got}, end.Add(-time.Millisecond)) == nil {
+		t.Fatal("duration_ms covering ended before 10.040s")
+	}
+	if coveringEntry([]Entry{got}, end) != nil {
+		t.Fatal("duration_ms covering still open at packing end")
+	}
+}
+
 func TestStartAtExactAndAtThreshold(t *testing.T) {
 	start := time.Date(2026, 9, 2, 2, 0, 0, 0, time.UTC)
 	clip := entry(start, 10*time.Second, 1, 7, 19)

@@ -1330,7 +1330,7 @@ func (a *Agent) entries() []schedule.Entry {
 	}
 	var out []schedule.Entry
 	for _, raw := range pkg.Entries {
-		entry, err := schedule.ParseEntry(raw.StartsAt, raw.DurationSeconds, raw.ScreenIDs, raw.Media.ID, raw.Media.URL, raw.Media.MimeType, raw.Position)
+		entry, err := schedule.ParseEntryDuration(raw.StartsAt, raw.DurationSeconds, raw.DurationMs, raw.ScreenIDs, raw.Media.ID, raw.Media.URL, raw.Media.MimeType, raw.Position)
 		if err != nil {
 			pos := raw.Position
 			mediaID := raw.Media.ID
