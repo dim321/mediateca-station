@@ -118,6 +118,9 @@ type Agent struct {
 	cacheAgain   bool
 	cacheWG      sync.WaitGroup
 	cacheNotify  chan struct{}
+	pollNotify   chan struct{}
+	pollWG       sync.WaitGroup
+	drainMu      sync.Mutex
 }
 
 const maxDoneCommands = 100
@@ -181,6 +184,7 @@ func newAgent(cfg config.File, h Hub, p Player, log *slog.Logger) (*Agent, error
 		logged:      map[string]struct{}{},
 		startedAt:   time.Now().UTC(),
 		cacheNotify: make(chan struct{}, 1),
+		pollNotify:  make(chan struct{}, 1),
 	}
 	_, _, a.telemetryInterval = health.TVMonitorSettings(nil)
 	if cfg.VoxelPath() {
@@ -312,9 +316,6 @@ func (a *Agent) ensureBroadcasts(ctx context.Context) {
 }
 
 func (a *Agent) loop(ctx context.Context) error {
-	poll := time.NewTicker(a.cfg.PollInterval)
-	defer poll.Stop()
-
 	schedule := time.NewTimer(time.Until(a.wake(a.now())))
 	defer schedule.Stop()
 
@@ -324,6 +325,14 @@ func (a *Agent) loop(ctx context.Context) error {
 	// keeps posting while cache fills.
 	go a.telemetryLoop(ctx)
 
+	// Package and config fetch stay off the tick select so a slow Hub
+	// download cannot push covering past late_threshold.
+	a.pollWG.Add(1)
+	go func() {
+		defer a.pollWG.Done()
+		a.pollLoop(ctx)
+	}()
+
 	// Start missing-media downloads for a disk-loaded package immediately,
 	// even if the first FetchPackage is slow or fails. Downloads run off
 	// the playback loop so tick can keep starting and stopping the current
@@ -332,7 +341,6 @@ func (a *Agent) loop(ctx context.Context) error {
 		a.kickCache(ctx)
 	}
 
-	a.poll(ctx)
 	a.tick(ctx)
 	a.drain(ctx)
 	resetScheduleTimer(schedule, a.wake(a.now()))
@@ -340,10 +348,10 @@ func (a *Agent) loop(ctx context.Context) error {
 	for {
 		select {
 		case <-ctx.Done():
+			a.pollWG.Wait()
 			a.cacheWG.Wait()
 			return nil
-		case <-poll.C:
-			a.poll(ctx)
+		case <-a.pollNotify:
 			a.tick(ctx)
 			a.drain(ctx)
 			resetScheduleTimer(schedule, a.wake(a.now()))
@@ -356,6 +364,32 @@ func (a *Agent) loop(ctx context.Context) error {
 			a.drain(ctx)
 			resetScheduleTimer(schedule, a.wake(a.now()))
 		}
+	}
+}
+
+func (a *Agent) pollLoop(ctx context.Context) {
+	poll := time.NewTicker(a.cfg.PollInterval)
+	defer poll.Stop()
+	a.poll(ctx)
+	a.notifyPoll()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-poll.C:
+			a.poll(ctx)
+			a.notifyPoll()
+		}
+	}
+}
+
+func (a *Agent) notifyPoll() {
+	if a.pollNotify == nil {
+		return
+	}
+	select {
+	case a.pollNotify <- struct{}{}:
+	default:
 	}
 }
 
@@ -1061,12 +1095,17 @@ func screenReachable(ctx context.Context, adbSerial string) bool {
 }
 
 func (a *Agent) tick(ctx context.Context) {
+	type screenApply struct {
+		serial string
+		cmds   []schedule.Command
+	}
+
 	a.promoteMu.RLock()
-	defer a.promoteMu.RUnlock()
 	now := a.now()
 	entries := a.entries()
 	a.logMapping()
 	screenList := a.screens()
+	var jobs []screenApply
 	for _, screenID := range a.playable() {
 		serial, ok := serialForScreen(screenList, screenID)
 		if !ok {
@@ -1080,10 +1119,21 @@ func (a *Agent) tick(ctx context.Context) {
 			on = &key
 		}
 		cmds := schedule.Commands(now, a.cfg.LateThreshold, screenID, entries, a.queue.Played, a.cache.Ready, on)
-		for _, cmd := range cmds {
-			a.apply(ctx, serial, cmd)
-		}
+		jobs = append(jobs, screenApply{serial: serial, cmds: cmds})
 	}
+	a.promoteMu.RUnlock()
+
+	var wg sync.WaitGroup
+	for _, job := range jobs {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for _, cmd := range job.cmds {
+				a.apply(ctx, job.serial, cmd)
+			}
+		}()
+	}
+	wg.Wait()
 }
 
 func (a *Agent) apply(ctx context.Context, serial string, cmd schedule.Command) {
@@ -1122,6 +1172,7 @@ func (a *Agent) apply(ctx context.Context, serial string, cmd schedule.Command) 
 				MediaID:     cmd.Entry.Media.ID,
 				Duration:    cmd.Entry.Duration,
 				Orientation: a.screenOrientation(cmd.ScreenID),
+				CoverKey:    schedule.EntryKey(cmd.ScreenID, cmd.Entry).String(),
 			}); err != nil {
 				a.log.Error("air start failed", "screen_id", cmd.ScreenID, "media_id", cmd.Entry.Media.ID, "err", err.Error())
 				_ = a.air.Stop(ctx, serial, cmd.ScreenID)
@@ -1134,6 +1185,12 @@ func (a *Agent) apply(ctx context.Context, serial string, cmd schedule.Command) 
 			return
 		}
 		key := schedule.EntryKey(cmd.ScreenID, cmd.Entry).String()
+		if a.queue.Played(key) {
+			a.onScreenMu.Lock()
+			a.onScreen[cmd.ScreenID] = schedule.EntryKey(cmd.ScreenID, cmd.Entry)
+			a.onScreenMu.Unlock()
+			return
+		}
 		if err := a.queue.Enqueue(report.Event{
 			ScreenID:     cmd.ScreenID,
 			MediaAssetID: cmd.Entry.Media.ID,
@@ -1164,6 +1221,8 @@ func (a *Agent) stopPlayback(ctx context.Context, serial string, screenID int) {
 }
 
 func (a *Agent) drain(ctx context.Context) {
+	a.drainMu.Lock()
+	defer a.drainMu.Unlock()
 	if a.isReportPaused() {
 		return
 	}
@@ -1290,7 +1349,7 @@ func (a *Agent) entries() []schedule.Entry {
 	}
 	var out []schedule.Entry
 	for _, raw := range pkg.Entries {
-		entry, err := schedule.ParseEntry(raw.StartsAt, raw.DurationSeconds, raw.ScreenIDs, raw.Media.ID, raw.Media.URL, raw.Media.MimeType, raw.Position)
+		entry, err := schedule.ParseEntryDuration(raw.StartsAt, raw.DurationSeconds, raw.DurationMs, raw.ScreenIDs, raw.Media.ID, raw.Media.URL, raw.Media.MimeType, raw.Position)
 		if err != nil {
 			pos := raw.Position
 			mediaID := raw.Media.ID

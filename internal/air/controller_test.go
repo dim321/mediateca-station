@@ -1,15 +1,19 @@
 package air
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"mediateca-station/internal/mpegts"
 )
 
 type memTV struct {
@@ -35,6 +39,379 @@ func (m *memTV) Stop(ctx context.Context) error {
 	defer m.mu.Unlock()
 	m.stops++
 	return nil
+}
+
+func TestControllerSameStartWhileFeedingKeepsOneWriter(t *testing.T) {
+	dir := t.TempDir()
+	media := filepath.Join(dir, "19")
+	if err := os.WriteFile(media, bytesRepeatTS(8), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var openCalls atomic.Int32
+	r, pipeW, _ := os.Pipe()
+	go io.Copy(io.Discard, r)
+	tv := &memTV{}
+	c := &Controller{
+		OpenWriter: func(port int) (io.WriteCloser, error) {
+			openCalls.Add(1)
+			return pipeW, nil
+		},
+		NewTV:     func(serial string) TV { return tv },
+		MediaPath: func(id int) string { return media },
+		StreamURL: func(screenID int) string { return "http://192.168.33.1:8091/" },
+		Pace:      "max",
+		ChunkSize: 18800,
+	}
+	ctx := context.Background()
+	req := StartReq{
+		ScreenID: 7, Serial: "192.168.33.182:5555", Port: 8091,
+		MediaID: 19, Duration: time.Second, CoverKey: "7:19:slot-a",
+	}
+	if err := c.Start(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Start(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	tv.mu.Lock()
+	urls := len(tv.urls)
+	tv.mu.Unlock()
+	if openCalls.Load() != 1 {
+		t.Fatalf("OpenWriter calls=%d want 1", openCalls.Load())
+	}
+	if urls != 1 {
+		t.Fatalf("StartStream calls=%d want 1", urls)
+	}
+	if err := c.Stop(ctx, req.Serial, req.ScreenID); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestControllerSameMediaReplayAfterEOFRefeeds(t *testing.T) {
+	dir := t.TempDir()
+	media := filepath.Join(dir, "133")
+	first := uniqueVideoPacket()
+	if err := os.WriteFile(media, first, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r, pipeW, _ := os.Pipe()
+	got := make(chan []byte, 1)
+	go func() {
+		b, _ := io.ReadAll(r)
+		got <- b
+	}()
+	tv := &memTV{}
+	c := &Controller{
+		OpenWriter: func(port int) (io.WriteCloser, error) { return pipeW, nil },
+		NewTV:      func(serial string) TV { return tv },
+		MediaPath:  func(id int) string { return media },
+		StreamURL:  func(screenID int) string { return "http://192.168.33.1:8091/" },
+		Pace:       "max",
+		ChunkSize:  188,
+	}
+	ctx := context.Background()
+	req := StartReq{
+		ScreenID: 33, Serial: "192.168.33.100:5555", Port: 8091,
+		MediaID: 133, Duration: 50 * time.Millisecond, CoverKey: "33:133:slot-a",
+	}
+	if err := c.Start(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(200 * time.Millisecond)
+	replay := uniqueVideoPacket()
+	replay[20] = 0xB2
+	replay[21] = 0x21
+	if err := os.WriteFile(media, replay, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	next := req
+	next.CoverKey = "33:133:slot-b"
+	if err := c.Start(ctx, next); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if err := c.Stop(ctx, req.Serial, req.ScreenID); err != nil {
+		t.Fatal(err)
+	}
+	_ = pipeW.Close()
+	out := <-got
+	if n := bytes.Count(out, []byte{0xB2, 0x21}); n < 1 {
+		t.Fatalf("replay marker copies=%d want file reopen after EOF", n)
+	}
+}
+
+func pacedVideoFile(t *testing.T, dir, name string, packets int) []byte {
+	t.Helper()
+	var payload []byte
+	for i := 0; i < packets; i++ {
+		pkt := make([]byte, 188)
+		pkt[0] = 0x47
+		pkt[1] = 0x41
+		pkt[2] = 0x00
+		pkt[3] = 0x10 | byte(i&0x0f)
+		p := pkt[4:]
+		p[0], p[1], p[2], p[3] = 0, 0, 1, 0xe0
+		p[6] = 0x80
+		p[7] = 0x80
+		p[8] = 5
+		pts := int64(90000 + i*3600)
+		p[9] = 0x21 | byte((pts>>30)&7)<<1
+		p[10] = byte(pts >> 22)
+		p[11] = byte((pts>>15)&0x7f)<<1 | 1
+		p[12] = byte(pts >> 7)
+		p[13] = byte(pts&0x7f)<<1 | 1
+		pkt[40] = 0xC3
+		pkt[41] = byte(i)
+		if i == 0 {
+			copy(pkt[18:], []byte{0x00, 0x00, 0x01, 0x65})
+		}
+		payload = append(payload, pkt...)
+	}
+	if err := os.WriteFile(filepath.Join(dir, name), payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return payload
+}
+
+func TestControllerSameMediaHoldThenReopenDuringTail(t *testing.T) {
+	dir := t.TempDir()
+	_ = pacedVideoFile(t, dir, "133", 8)
+	media := filepath.Join(dir, "133")
+	r, pipeW, _ := os.Pipe()
+	got := make(chan []byte, 1)
+	go func() {
+		b, _ := io.ReadAll(r)
+		got <- b
+	}()
+	tv := &memTV{}
+	c := &Controller{
+		OpenWriter: func(port int) (io.WriteCloser, error) { return pipeW, nil },
+		NewTV:      func(serial string) TV { return tv },
+		MediaPath:  func(id int) string { return media },
+		StreamURL:  func(screenID int) string { return "http://192.168.33.1:8091/" },
+		Pace:       "realtime",
+		ChunkSize:  188,
+	}
+	ctx := context.Background()
+	req := StartReq{
+		ScreenID: 33, Serial: "192.168.33.100:5555", Port: 8091,
+		MediaID: 133, Duration: 80 * time.Millisecond, CoverKey: "33:133:slot-a",
+	}
+	if err := c.Start(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(90 * time.Millisecond)
+	rewritten := pacedVideoFile(t, dir, "133", 8)
+	for i := 0; i < 8; i++ {
+		rewritten[i*188+41] = byte(0x80 + i)
+	}
+	if err := os.WriteFile(media, rewritten, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	next := req
+	next.CoverKey = "33:133:slot-b"
+	start := time.Now()
+	if err := c.Start(ctx, next); err != nil {
+		t.Fatal(err)
+	}
+	if time.Since(start) < 80*time.Millisecond {
+		t.Fatal("same-media start during tail returned before EOF hold")
+	}
+	time.Sleep(200 * time.Millisecond)
+	if err := c.Stop(ctx, req.Serial, req.ScreenID); err != nil {
+		t.Fatal(err)
+	}
+	_ = pipeW.Close()
+	out := <-got
+	if n := bytes.Count(out, []byte{0xC3, 0x80}); n < 1 {
+		t.Fatalf("rewritten first packet copies=%d want reopen after EOF", n)
+	}
+}
+
+func TestControllerDifferentMediaWaitsForEOF(t *testing.T) {
+	dir := t.TempDir()
+	_ = pacedVideoFile(t, dir, "19", 8)
+	second := uniqueVideoPacket()
+	if err := os.WriteFile(filepath.Join(dir, "20"), second, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r, pipeW, _ := os.Pipe()
+	got := make(chan []byte, 1)
+	go func() {
+		b, _ := io.ReadAll(r)
+		got <- b
+	}()
+	tv := &memTV{}
+	c := &Controller{
+		OpenWriter: func(port int) (io.WriteCloser, error) { return pipeW, nil },
+		NewTV:      func(serial string) TV { return tv },
+		MediaPath: func(id int) string {
+			return filepath.Join(dir, strconv.Itoa(id))
+		},
+		StreamURL: func(screenID int) string { return "http://192.168.33.1:8091/" },
+		Pace:      "realtime",
+		ChunkSize: 188,
+	}
+	ctx := context.Background()
+	req := StartReq{ScreenID: 7, Serial: "192.168.33.182:5555", Port: 8091, MediaID: 19, Duration: 80 * time.Millisecond, CoverKey: "7:19:slot-a"}
+	if err := c.Start(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(90 * time.Millisecond)
+	if err := c.Start(ctx, StartReq{ScreenID: 7, Serial: req.Serial, Port: 8091, MediaID: 20, Duration: time.Second, CoverKey: "7:20:slot-b"}); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if err := c.Stop(ctx, req.Serial, req.ScreenID); err != nil {
+		t.Fatal(err)
+	}
+	_ = pipeW.Close()
+	out := <-got
+	lastFirst := []byte{0xC3, 0x07}
+	secondMark := []byte{0xB2, 0x20}
+	if bytes.Count(out, lastFirst) < 1 {
+		t.Fatal("first file was cut before EOF")
+	}
+	if bytes.Count(out, secondMark) < 1 {
+		t.Fatal("second file did not start after EOF")
+	}
+	firstEnd := bytes.Index(out, lastFirst)
+	secondAt := bytes.Index(out, secondMark)
+	if firstEnd < 0 || secondAt < 0 || secondAt < firstEnd {
+		t.Fatalf("switch order firstEnd=%d secondAt=%d", firstEnd, secondAt)
+	}
+}
+
+func TestControllerIdleAfterLongClipKeepsKeyframe(t *testing.T) {
+	dir := t.TempDir()
+	const packets = 120
+	payload := pacedVideoFile(t, dir, "19", packets)
+	media := filepath.Join(dir, "19")
+	r, pipeW, _ := os.Pipe()
+	got := make(chan []byte, 1)
+	go func() {
+		b, _ := io.ReadAll(r)
+		got <- b
+	}()
+	tv := &memTV{}
+	c := &Controller{
+		OpenWriter: func(port int) (io.WriteCloser, error) { return pipeW, nil },
+		NewTV:      func(serial string) TV { return tv },
+		MediaPath:  func(id int) string { return media },
+		StreamURL:  func(screenID int) string { return "http://192.168.33.1:8091/" },
+		Pace:       "max",
+		ChunkSize:  18800,
+	}
+	ctx := context.Background()
+	req := StartReq{ScreenID: 7, Serial: "192.168.33.182:5555", Port: 8091, MediaID: 19, Duration: time.Second}
+	if err := c.Start(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(250 * time.Millisecond)
+	if err := c.Stop(ctx, req.Serial, req.ScreenID); err != nil {
+		t.Fatal(err)
+	}
+	_ = pipeW.Close()
+	out := <-got
+	fileEnd := joinNullPackets*mpegts.PacketSize + len(payload)
+	if len(out) <= fileEnd {
+		t.Fatalf("output len=%d want idle bytes after %d-packet clip", len(out), packets)
+	}
+	idle := out[fileEnd:]
+	var hdr mpegts.HeaderCache
+	info := hdr.Analyze(idle)
+	if info.KeyStart < 0 {
+		t.Fatal("post-EOF idle bytes missing keyframe")
+	}
+}
+
+func TestControllerIdleAfterEOFKeepsVideoPackets(t *testing.T) {
+	dir := t.TempDir()
+	_ = pacedVideoFile(t, dir, "19", 4)
+	media := filepath.Join(dir, "19")
+	r, pipeW, _ := os.Pipe()
+	got := make(chan []byte, 1)
+	go func() {
+		b, _ := io.ReadAll(r)
+		got <- b
+	}()
+	tv := &memTV{}
+	c := &Controller{
+		OpenWriter: func(port int) (io.WriteCloser, error) { return pipeW, nil },
+		NewTV:      func(serial string) TV { return tv },
+		MediaPath:  func(id int) string { return media },
+		StreamURL:  func(screenID int) string { return "http://192.168.33.1:8091/" },
+		Pace:       "max",
+		ChunkSize:  188,
+	}
+	ctx := context.Background()
+	req := StartReq{ScreenID: 7, Serial: "192.168.33.182:5555", Port: 8091, MediaID: 19, Duration: time.Second}
+	if err := c.Start(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(250 * time.Millisecond)
+	if err := c.Stop(ctx, req.Serial, req.ScreenID); err != nil {
+		t.Fatal(err)
+	}
+	_ = pipeW.Close()
+	out := <-got
+	video := 0
+	for i := 0; i+188 <= len(out); i += 188 {
+		if mpegts.PID(out[i:i+188]) != 0x1FFF {
+			video++
+		}
+	}
+	if video < 5 {
+		t.Fatalf("video packets=%d want idle GOP repeat after EOF", video)
+	}
+}
+
+func TestControllerLastViewerStopCancelsFeed(t *testing.T) {
+	dir := t.TempDir()
+	_ = pacedVideoFile(t, dir, "19", 12)
+	media := filepath.Join(dir, "19")
+	r, pipeW, _ := os.Pipe()
+	go io.Copy(io.Discard, r)
+	tv := &memTV{}
+	c := &Controller{
+		OpenWriter: func(port int) (io.WriteCloser, error) { return pipeW, nil },
+		NewTV:      func(serial string) TV { return tv },
+		MediaPath:  func(id int) string { return media },
+		StreamURL:  func(screenID int) string { return "http://192.168.33.1:8091/" },
+		Pace:       "realtime",
+		ChunkSize:  188,
+	}
+	ctx := context.Background()
+	req := StartReq{ScreenID: 7, Serial: "192.168.33.182:5555", Port: 8091, MediaID: 19, Duration: time.Second}
+	if err := c.Start(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	if err := c.Stop(ctx, req.Serial, req.ScreenID); err != nil {
+		t.Fatal(err)
+	}
+	if time.Since(start) > 400*time.Millisecond {
+		t.Fatalf("stop waited for EOF: %s", time.Since(start))
+	}
+}
+
+func bytesRepeatTS(n int) []byte {
+	pkt := make([]byte, 188)
+	pkt[0] = 0x47
+	return bytes.Repeat(pkt, n)
+}
+
+func uniqueVideoPacket() []byte {
+	pkt := make([]byte, 188)
+	pkt[0] = 0x47
+	pkt[1] = 0x41
+	pkt[2] = 0x00
+	pkt[3] = 0x10
+	pkt[4] = 0x51
+	pkt[5] = 0xA5
+	pkt[20] = 0xB2
+	pkt[21] = 0x20
+	return pkt
 }
 
 func TestControllerStartFeedsAndStartsTV(t *testing.T) {

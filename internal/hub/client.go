@@ -173,6 +173,8 @@ type Entry struct {
 	OffsetSeconds        int     `json:"offset_seconds"`
 	StartsAt             *string `json:"starts_at"`
 	DurationSeconds      int     `json:"duration_seconds"`
+	DurationMs           *int    `json:"duration_ms,omitempty"`
+	OffsetMs             *int    `json:"offset_ms,omitempty"`
 	SourceKind           string  `json:"source_kind"`
 	MediaPlanID          *int    `json:"media_plan_id"`
 	ScreenIDs            []int   `json:"screen_ids"`

@@ -112,6 +112,118 @@ func TestPortServesFIFOBytes(t *testing.T) {
 	}
 }
 
+func TestPortNullOnlyIdleGivesNoBodyBytes(t *testing.T) {
+	dir := t.TempDir()
+	port := freePort(t)
+	fifo := filepath.Join(dir, "stream.ts")
+	p, err := Start(context.Background(), "127.0.0.1", port, fifo, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Stop() }()
+
+	w, err := os.OpenFile(fifo, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nullPkt := make([]byte, mpegts.PacketSize)
+	nullPkt[0], nullPkt[1], nullPkt[2], nullPkt[3] = 0x47, 0x1f, 0xff, 0x10
+	for i := 0; i < 20; i++ {
+		if _, err := w.Write(nullPkt); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	url := "http://127.0.0.1:" + strconv.Itoa(port) + "/"
+	got := make(chan int, 1)
+	go func() {
+		resp, err := http.Get(url)
+		if resp != nil {
+			defer resp.Body.Close()
+		}
+		if err != nil {
+			got <- -1
+			return
+		}
+		buf := make([]byte, mpegts.PacketSize)
+		n, _ := resp.Body.Read(buf)
+		got <- n
+	}()
+	waitClients(t, p, 1)
+	for i := 0; i < 20; i++ {
+		if _, err := w.Write(nullPkt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	select {
+	case n := <-got:
+		t.Fatalf("client received %d bytes on null-only idle", n)
+	case <-time.After(400 * time.Millisecond):
+	}
+	_ = w.Close()
+}
+
+func TestPortIdleGOPRepeatDeliversBody(t *testing.T) {
+	dir := t.TempDir()
+	port := freePort(t)
+	fifo := filepath.Join(dir, "stream.ts")
+	p, err := Start(context.Background(), "127.0.0.1", port, fifo, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Stop() }()
+
+	w, err := os.OpenFile(fifo, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gop := keyChunk()
+	if _, err := w.Write(gop); err != nil {
+		t.Fatal(err)
+	}
+
+	url := "http://127.0.0.1:" + strconv.Itoa(port) + "/"
+	got := make(chan []byte, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		resp, err := http.Get(url)
+		if resp != nil {
+			defer resp.Body.Close()
+		}
+		if err != nil {
+			errCh <- err
+			return
+		}
+		buf := make([]byte, mpegts.PacketSize)
+		n, err := io.ReadFull(resp.Body, buf)
+		if err != nil {
+			errCh <- err
+			return
+		}
+		got <- buf[:n]
+	}()
+	waitClients(t, p, 1)
+	deadline := time.Now().Add(800 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if _, err := w.Write(gop); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case err := <-errCh:
+			t.Fatal(err)
+		case buf := <-got:
+			if len(buf) < mpegts.PacketSize {
+				t.Fatalf("short body %d", len(buf))
+			}
+			_ = w.Close()
+			return
+		case <-time.After(40 * time.Millisecond):
+		}
+	}
+	_ = w.Close()
+	t.Fatal("idle GOP repeat produced no body bytes")
+}
+
 func TestPortWaitsForKeyframe(t *testing.T) {
 	dir := t.TempDir()
 	port := freePort(t)

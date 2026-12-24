@@ -54,7 +54,17 @@ type PlayedFunc func(key string) bool
 type ReadyFunc func(mediaID int, url string) bool
 
 func ParseEntry(startsAt *string, durationSeconds int, screenIDs []int, mediaID int, rawURL, mime string, position int) (Entry, error) {
-	if startsAt == nil || *startsAt == "" || durationSeconds <= 0 || mediaID == 0 || rawURL == "" || mime == "" {
+	return ParseEntryDuration(startsAt, durationSeconds, nil, screenIDs, mediaID, rawURL, mime, position)
+}
+
+func ParseEntryDuration(startsAt *string, durationSeconds int, durationMs *int, screenIDs []int, mediaID int, rawURL, mime string, position int) (Entry, error) {
+	if startsAt == nil || *startsAt == "" || mediaID == 0 || rawURL == "" || mime == "" {
+		return Entry{}, fmt.Errorf("ignored_entry")
+	}
+	duration := time.Duration(durationSeconds) * time.Second
+	if durationMs != nil && *durationMs > 0 {
+		duration = time.Duration(*durationMs) * time.Millisecond
+	} else if durationSeconds <= 0 {
 		return Entry{}, fmt.Errorf("ignored_entry")
 	}
 	parsed, err := time.Parse(time.RFC3339, *startsAt)
@@ -65,7 +75,7 @@ func ParseEntry(startsAt *string, durationSeconds int, screenIDs []int, mediaID 
 		Position:    position,
 		StartsAt:    parsed,
 		StartsAtRaw: *startsAt,
-		Duration:    time.Duration(durationSeconds) * time.Second,
+		Duration:    duration,
 		ScreenIDs:   append([]int(nil), screenIDs...),
 		Media:       Media{ID: mediaID, URL: rawURL, MimeType: mime},
 	}, nil
@@ -86,7 +96,7 @@ func Commands(now time.Time, late time.Duration, screenID int, entries []Entry, 
 		}
 	}
 	if covering != nil {
-		cmds = append(cmds, startOrSkip(now, late, screenID, *covering, played, ready, onScreen)...)
+		cmds = append(cmds, startOrSkip(now, late, screenID, play, *covering, played, ready, onScreen)...)
 	}
 	for _, entry := range play {
 		if covering != nil && EntryKey(screenID, entry) == EntryKey(screenID, *covering) {
@@ -112,7 +122,7 @@ func WakeAt(now time.Time, late time.Duration, screenID int, entries []Entry, pl
 		consider(entry.StartsAt.Add(entry.Duration))
 		consider(entry.StartsAt.Add(late))
 	}
-	if covering := coveringEntry(play, now); covering != nil && !now.After(covering.StartsAt.Add(late)) && !played(EntryKey(screenID, *covering).String()) {
+	if covering := coveringEntry(play, now); covering != nil && now.Before(covering.StartsAt.Add(covering.Duration)) && !played(EntryKey(screenID, *covering).String()) {
 		soon := now.Add(200 * time.Millisecond)
 		if soon.Before(wake) {
 			wake = soon
@@ -122,12 +132,12 @@ func WakeAt(now time.Time, late time.Duration, screenID int, entries []Entry, pl
 	return wake
 }
 
-func startOrSkip(now time.Time, late time.Duration, screenID int, entry Entry, played PlayedFunc, ready ReadyFunc, onScreen *Key) []Command {
+func startOrSkip(now time.Time, late time.Duration, screenID int, play []Entry, entry Entry, played PlayedFunc, ready ReadyFunc, onScreen *Key) []Command {
 	key := EntryKey(screenID, entry)
 	if played(key.String()) || (onScreen != nil && *onScreen == key) {
 		return nil
 	}
-	if now.After(entry.StartsAt.Add(late)) {
+	if now.After(entry.StartsAt.Add(late)) && !heldFromPrevious(play, screenID, entry, onScreen) {
 		reason := "late"
 		if !ready(entry.Media.ID, entry.Media.URL) {
 			reason = "missing_file"
@@ -142,6 +152,21 @@ func startOrSkip(now time.Time, late time.Duration, screenID int, entry Entry, p
 
 func sameCovering(screenID int, covering *Entry, onScreen Key) bool {
 	return covering != nil && EntryKey(screenID, *covering) == onScreen
+}
+
+func heldFromPrevious(play []Entry, screenID int, entry Entry, onScreen *Key) bool {
+	if onScreen == nil {
+		return false
+	}
+	cur, ok := find(play, *onScreen)
+	if !ok {
+		return false
+	}
+	next, ok := nextAfter(play, cur)
+	if !ok || EntryKey(screenID, next) != EntryKey(screenID, entry) {
+		return false
+	}
+	return !next.StartsAt.After(cur.StartsAt.Add(cur.Duration).Add(time.Second))
 }
 
 func holdForJoin(now time.Time, play []Entry, onScreen Key, covering *Entry, screenID int) bool {
