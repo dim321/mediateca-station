@@ -825,3 +825,66 @@ func TestControllerStartStreamFailureTearsDownChannel(t *testing.T) {
 		t.Fatalf("writer Close calls=%d want 1", closeCalls.Load())
 	}
 }
+
+func TestControllerCancelDuringFeedWaitDoesNotReplaceFeed(t *testing.T) {
+	dir := t.TempDir()
+	media19 := filepath.Join(dir, "19")
+	media20 := filepath.Join(dir, "20")
+	clip := bytes.Repeat([]byte{0x47, 0x00}, 188*40)
+	if err := os.WriteFile(media19, clip, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(media20, clip, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r, pipeW, _ := os.Pipe()
+	go io.Copy(io.Discard, r)
+	tv := &memTV{}
+	c := &Controller{
+		OpenWriter: func(port int) (io.WriteCloser, error) { return pipeW, nil },
+		NewTV:      func(serial string) TV { return tv },
+		MediaPath: func(id int) string {
+			if id == 20 {
+				return media20
+			}
+			return media19
+		},
+		StreamURL: func(screenID int) string { return "http://192.168.33.1:8091/" },
+		Pace:      "realtime",
+		ChunkSize: 188,
+	}
+	ctx := context.Background()
+	first := StartReq{ScreenID: 7, Serial: "192.168.33.182:5555", Port: 8091, MediaID: 19, Duration: 2 * time.Second, CoverKey: "7:19:a"}
+	if err := c.Start(ctx, first); err != nil {
+		t.Fatal(err)
+	}
+
+	startCtx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- c.Start(startCtx, StartReq{ScreenID: 7, Serial: first.Serial, Port: 8091, MediaID: 20, Duration: 2 * time.Second, CoverKey: "7:20:b"})
+	}()
+	time.Sleep(80 * time.Millisecond)
+	cancel()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("cancelled Start returned nil")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("cancelled Start did not return")
+	}
+	c.mu.Lock()
+	ch := c.channels[first.Port]
+	mediaID := 0
+	if ch != nil {
+		mediaID = ch.mediaID
+	}
+	c.mu.Unlock()
+	if mediaID != 19 {
+		t.Fatalf("cancelled Start replaced feed media=%d", mediaID)
+	}
+	if err := c.Stop(ctx, first.Serial, first.ScreenID); err != nil {
+		t.Fatal(err)
+	}
+}

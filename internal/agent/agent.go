@@ -122,8 +122,31 @@ type Agent struct {
 	cacheWG      sync.WaitGroup
 	cacheNotify  chan struct{}
 	pollNotify   chan struct{}
+	drainNotify  chan struct{}
 	pollWG       sync.WaitGroup
+	drainWG      sync.WaitGroup
 	drainMu      sync.Mutex
+
+	workerCtx     context.Context
+	workerCancel  context.CancelFunc
+	screenMu      sync.Mutex
+	screenWorkers map[int]*screenWorker
+	screenWG      sync.WaitGroup
+}
+
+type screenJob struct {
+	cmd      schedule.Command
+	startCtx context.Context
+}
+
+type screenWorker struct {
+	serial      string
+	mu          sync.Mutex
+	pending     []screenJob
+	running     bool
+	inFlight    schedule.Key
+	inFlightOn  bool
+	startCancel context.CancelFunc
 }
 
 const maxDoneCommands = 100
@@ -174,20 +197,25 @@ func newAgent(cfg config.File, h Hub, p Player, log *slog.Logger) (*Agent, error
 	if err != nil {
 		return nil, err
 	}
+	workerCtx, workerCancel := context.WithCancel(context.Background())
 	a := &Agent{
-		cfg:         cfg,
-		hub:         h,
-		player:      p,
-		cache:       cache.New(media),
-		queue:       q,
-		log:         log,
-		now:         func() time.Time { return time.Now().UTC() },
-		onScreen:    map[int]schedule.Key{},
-		lastStart:   map[int]time.Time{},
-		logged:      map[string]struct{}{},
-		startedAt:   time.Now().UTC(),
-		cacheNotify: make(chan struct{}, 1),
-		pollNotify:  make(chan struct{}, 1),
+		cfg:           cfg,
+		hub:           h,
+		player:        p,
+		cache:         cache.New(media),
+		queue:         q,
+		log:           log,
+		now:           func() time.Time { return time.Now().UTC() },
+		onScreen:      map[int]schedule.Key{},
+		lastStart:     map[int]time.Time{},
+		logged:        map[string]struct{}{},
+		startedAt:     time.Now().UTC(),
+		cacheNotify:   make(chan struct{}, 1),
+		pollNotify:    make(chan struct{}, 1),
+		drainNotify:   make(chan struct{}, 1),
+		workerCtx:     workerCtx,
+		workerCancel:  workerCancel,
+		screenWorkers: map[int]*screenWorker{},
 	}
 	_, _, a.telemetryInterval = health.TVMonitorSettings(nil)
 	if cfg.VoxelPath() {
@@ -336,6 +364,14 @@ func (a *Agent) loop(ctx context.Context) error {
 		a.pollLoop(ctx)
 	}()
 
+	// Play-event POST must not share the schedule select: Hub latency on
+	// this path can exceed late_threshold.
+	a.drainWG.Add(1)
+	go func() {
+		defer a.drainWG.Done()
+		a.drainLoop(ctx)
+	}()
+
 	// Start missing-media downloads for a disk-loaded package immediately,
 	// even if the first FetchPackage is slow or fails. Downloads run off
 	// the playback loop so tick can keep starting and stopping the current
@@ -345,28 +381,52 @@ func (a *Agent) loop(ctx context.Context) error {
 	}
 
 	a.tick(ctx)
-	a.drain(ctx)
+	a.notifyDrain()
 	resetScheduleTimer(schedule, a.wake(a.now()))
 
 	for {
 		select {
 		case <-ctx.Done():
 			a.pollWG.Wait()
+			a.drainWG.Wait()
 			a.cacheWG.Wait()
+			a.stopWorkers()
 			return nil
 		case <-a.pollNotify:
 			a.tick(ctx)
-			a.drain(ctx)
+			a.notifyDrain()
 			resetScheduleTimer(schedule, a.wake(a.now()))
 		case <-schedule.C:
 			a.tick(ctx)
-			a.drain(ctx)
+			a.notifyDrain()
 			resetScheduleTimer(schedule, a.wake(a.now()))
 		case <-a.cacheNotify:
 			a.tick(ctx)
-			a.drain(ctx)
+			a.notifyDrain()
 			resetScheduleTimer(schedule, a.wake(a.now()))
 		}
+	}
+}
+
+func (a *Agent) drainLoop(ctx context.Context) {
+	a.drain(ctx)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-a.drainNotify:
+			a.drain(ctx)
+		}
+	}
+}
+
+func (a *Agent) notifyDrain() {
+	if a.drainNotify == nil {
+		return
+	}
+	select {
+	case a.drainNotify <- struct{}{}:
+	default:
 	}
 }
 
@@ -690,7 +750,7 @@ func (a *Agent) afterPoll(ctx context.Context) {
 	if !a.isReportPaused() {
 		a.pollCommands(ctx)
 	}
-	a.drain(ctx)
+	a.notifyDrain()
 }
 
 func (a *Agent) pollCommands(ctx context.Context) {
@@ -1142,10 +1202,11 @@ func screenReachable(ctx context.Context, adbSerial string) bool {
 	return false
 }
 
-func (a *Agent) tick(ctx context.Context) {
+func (a *Agent) tick(_ context.Context) {
 	type screenApply struct {
-		serial string
-		cmds   []schedule.Command
+		screenID int
+		serial   string
+		cmds     []schedule.Command
 	}
 
 	a.promoteMu.RLock()
@@ -1163,25 +1224,161 @@ func (a *Agent) tick(ctx context.Context) {
 		a.onScreenMu.RLock()
 		key, found := a.onScreen[screenID]
 		a.onScreenMu.RUnlock()
+		if !found {
+			key, found = a.inFlightKey(screenID)
+		}
 		if found {
 			on = &key
 		}
 		cmds := schedule.Commands(now, a.cfg.LateThreshold, screenID, entries, a.queue.Played, a.cache.Ready, on)
-		jobs = append(jobs, screenApply{serial: serial, cmds: cmds})
+		jobs = append(jobs, screenApply{screenID: screenID, serial: serial, cmds: cmds})
 	}
 	a.promoteMu.RUnlock()
 
-	var wg sync.WaitGroup
 	for _, job := range jobs {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for _, cmd := range job.cmds {
-				a.apply(ctx, job.serial, cmd)
-			}
-		}()
+		a.dispatchScreen(job.screenID, job.serial, job.cmds)
 	}
-	wg.Wait()
+}
+
+func (a *Agent) dispatchScreen(screenID int, serial string, cmds []schedule.Command) {
+	if len(cmds) == 0 {
+		return
+	}
+	w := a.screenWorker(screenID, serial)
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	var jobs []screenJob
+	for _, cmd := range cmds {
+		switch cmd.Kind {
+		case schedule.KindStart:
+			key := schedule.EntryKey(cmd.ScreenID, cmd.Entry)
+			if w.inFlightOn && w.inFlight == key {
+				continue
+			}
+			if w.startCancel != nil {
+				w.startCancel()
+			}
+			startCtx, cancel := context.WithCancel(a.workerContext())
+			w.inFlight = key
+			w.inFlightOn = true
+			w.startCancel = cancel
+			jobs = append(jobs, screenJob{cmd: cmd, startCtx: startCtx})
+		case schedule.KindStop:
+			if w.startCancel != nil {
+				w.startCancel()
+			}
+			jobs = append(jobs, screenJob{cmd: cmd})
+		default:
+			jobs = append(jobs, screenJob{cmd: cmd})
+		}
+	}
+	if len(jobs) == 0 {
+		return
+	}
+	w.pending = append(w.pending, jobs...)
+	if w.running {
+		return
+	}
+	w.running = true
+	a.screenWG.Add(1)
+	go a.runScreenWorker(w)
+}
+
+func (a *Agent) screenWorker(screenID int, serial string) *screenWorker {
+	a.screenMu.Lock()
+	defer a.screenMu.Unlock()
+	if a.screenWorkers == nil {
+		a.screenWorkers = map[int]*screenWorker{}
+	}
+	w, ok := a.screenWorkers[screenID]
+	if !ok {
+		w = &screenWorker{serial: serial}
+		a.screenWorkers[screenID] = w
+		return w
+	}
+	if serial != "" {
+		w.serial = serial
+	}
+	return w
+}
+
+func (a *Agent) runScreenWorker(w *screenWorker) {
+	defer a.screenWG.Done()
+	for {
+		w.mu.Lock()
+		if len(w.pending) == 0 {
+			w.running = false
+			w.mu.Unlock()
+			return
+		}
+		batch := w.pending
+		w.pending = nil
+		w.mu.Unlock()
+		for _, job := range batch {
+			ctx := a.workerContext()
+			if job.startCtx != nil {
+				ctx = job.startCtx
+			}
+			a.apply(ctx, w.serial, job.cmd)
+			if job.cmd.Kind == schedule.KindStart {
+				a.finishStart(job.cmd.ScreenID, job.cmd)
+			}
+		}
+	}
+}
+
+func (a *Agent) finishStart(screenID int, cmd schedule.Command) {
+	w := a.screenWorker(screenID, "")
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	key := schedule.EntryKey(cmd.ScreenID, cmd.Entry)
+	if w.inFlightOn && w.inFlight == key {
+		w.inFlightOn = false
+		w.startCancel = nil
+	}
+}
+
+func (a *Agent) inFlightKey(screenID int) (schedule.Key, bool) {
+	a.screenMu.Lock()
+	w := a.screenWorkers[screenID]
+	a.screenMu.Unlock()
+	if w == nil {
+		return schedule.Key{}, false
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if !w.inFlightOn {
+		return schedule.Key{}, false
+	}
+	return w.inFlight, true
+}
+
+func (a *Agent) workerContext() context.Context {
+	if a.workerCtx != nil {
+		return a.workerCtx
+	}
+	return context.Background()
+}
+
+func (a *Agent) stopWorkers() {
+	if a.workerCancel != nil {
+		a.workerCancel()
+	}
+	a.screenMu.Lock()
+	workers := make([]*screenWorker, 0, len(a.screenWorkers))
+	for _, w := range a.screenWorkers {
+		workers = append(workers, w)
+	}
+	a.screenMu.Unlock()
+	for _, w := range workers {
+		w.mu.Lock()
+		if w.startCancel != nil {
+			w.startCancel()
+		}
+		w.mu.Unlock()
+	}
+	a.screenWG.Wait()
 }
 
 func (a *Agent) apply(ctx context.Context, serial string, cmd schedule.Command) {
@@ -1223,13 +1420,20 @@ func (a *Agent) apply(ctx context.Context, serial string, cmd schedule.Command) 
 				CoverKey:    schedule.EntryKey(cmd.ScreenID, cmd.Entry).String(),
 			}); err != nil {
 				a.log.Error("air start failed", "screen_id", cmd.ScreenID, "media_id", cmd.Entry.Media.ID, "err", err.Error())
-				_ = a.air.Stop(ctx, serial, cmd.ScreenID)
+				_ = a.air.Stop(a.workerContext(), serial, cmd.ScreenID)
+				return
+			}
+			if ctx.Err() != nil {
+				_ = a.air.Stop(a.workerContext(), serial, cmd.ScreenID)
 				return
 			}
 			a.markScreenStarted(cmd.ScreenID)
 		} else if err := a.player.Start(ctx, serial, a.mediaURL(cmd.Entry.Media.ID), cmd.Entry.Media.MimeType); err != nil {
 			a.log.Error("adb start failed", "screen_id", cmd.ScreenID, "media_id", cmd.Entry.Media.ID)
-			_ = a.player.Stop(ctx, serial)
+			_ = a.player.Stop(a.workerContext(), serial)
+			return
+		} else if ctx.Err() != nil {
+			_ = a.player.Stop(a.workerContext(), serial)
 			return
 		}
 		key := schedule.EntryKey(cmd.ScreenID, cmd.Entry).String()
@@ -1251,6 +1455,7 @@ func (a *Agent) apply(ctx context.Context, serial string, cmd schedule.Command) 
 		a.onScreenMu.Lock()
 		a.onScreen[cmd.ScreenID] = schedule.EntryKey(cmd.ScreenID, cmd.Entry)
 		a.onScreenMu.Unlock()
+		a.notifyDrain()
 		a.log.Info("start", "screen_id", cmd.ScreenID, "media_id", cmd.Entry.Media.ID, "starts_at", cmd.Entry.StartsAtRaw)
 	case schedule.KindSkip:
 		id := "skip:" + schedule.EntryKey(cmd.ScreenID, cmd.Entry).String() + ":" + cmd.Reason
