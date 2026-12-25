@@ -1645,14 +1645,11 @@ func (a *Agent) setDisplayOrientation(ctx context.Context, serial, orientation s
 	if a.setOrientationFn != nil {
 		return a.setOrientationFn(ctx, serial, orientation)
 	}
-	if code, ok := tv.VoxelOrientationCode(orientation); ok {
-		agent := tv.NewAgent(serial)
-		if err := agent.SetOrientation(ctx, code); err == nil {
-			return nil
-		}
+	code, ok := tv.VoxelOrientationCode(orientation)
+	if !ok {
+		return fmt.Errorf("unknown orientation %q", orientation)
 	}
-	d := &tv.Device{Serial: serial, Runner: tv.ExecRunner{}}
-	return d.SetDisplayOrientation(ctx, orientation)
+	return tv.NewAgent(serial).SetOrientation(ctx, code)
 }
 
 func (a *Agent) runHealthWatcher(ctx context.Context) {

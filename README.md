@@ -23,13 +23,9 @@ On each Android TV:
 
 1. Install VLC from the store. The package name must be `org.videolan.vlc`.
 2. Enable network ADB. Note the serial as `host:5555`.
-3. Mount the set. Hub `screens[].orientation` drives Android `user_rotation`
-   over ADB (`portrait` → 1, `landscape` → 0) when config is applied and again
-   when the player reconnects. After `settings put`, the station also runs
-   `wm user-rotation lock`. On a mediabox or a device without Leanback it
-   first enables `wm fixed-to-user-rotation` and
-   `wm set-ignore-orientation-request`. Unknown `wm` commands fall back to
-   the settings path so older TVs keep working.
+3. Mount the set. Hub `screens[].orientation` goes to Voxel
+   `set_orientation` (`landscape` → `0`, `portrait` → `1`). Station does not
+   rotate the Android system frame with `settings put system user_rotation`.
 
 ## Mini-PC
 
