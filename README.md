@@ -125,8 +125,13 @@ Default for new stations. No `/home/stream/bin/broadcast` on disk.
    `/home/voxel/apk/voxel-mediastream.apk` (mode `0644`, owned by `voxel`;
    `/home/voxel` gets `o+x` so `mediateca` can read it for `adb install`).
    If that file is already on the mini-PC, the copy is skipped. `-f` copies
-   it again. The repo APK is required only when a copy runs. TVs may be offline at
-   install time — the script does **not** `adb install` onto TVs.
+   it again. The repo APK is required only when a copy runs. Each deploy also
+   copies `deploy/player_update` to `/home/voxel/apk/player_update` (mode
+   `0755`). On the station, `~/apk/player_update` updates Voxel on every
+   connected TV and mediabox: `adb install -r`, and if the old package
+   signature does not match, it uninstalls that package first. TVs may be
+   offline at install time — the deploy script does **not** `adb install`
+   onto TVs.
 2. When TVs join eth0 and Hub sends `fetch_screens`, station reports leases
    and installs the Voxel APK on each discovered TV if `com.voxel.mediastream`
    is missing or `/api/health` is not version `1.1.11`.
@@ -273,7 +278,8 @@ sh deploy/install-stations.sh deploy/stations.tsv
 The script writes `/etc/hosts` with `192.168.100.250 broadcast.mediateca.store` and
 deploys Voxel YAML **without** local `screens`. Screen wiring (`adb_serial`, `mac`,
 `stream_port`) arrives from Hub config after the process starts; until then logs
-show no air playback.
+show no air playback. After deploy, update players on that station with
+`~/apk/player_update`.
 
 Set `SSH_USER` when the SSH login on the mini-PC is not your local `$USER`.
 Re-running the script refreshes the binary and restarts `mediateca-station`.
@@ -395,5 +401,6 @@ journalctl -u mediateca-station -f
 `skip` lines use `reason=late`, `reason=missing_file`, `reason=conflict`, or
 `reason=ignored_entry`. `hub token rejected` means the bearer token was
 refused; playback of the stored package continues, and new play reports wait
-until a later poll succeeds. The token and the HTTP secret are not written to
-the log.
+until a later poll succeeds. Play-event POST and a sibling screen's EOF wait
+do not pause covering of other screens. The token and the HTTP secret are not
+written to the log.

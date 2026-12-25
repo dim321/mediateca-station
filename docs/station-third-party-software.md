@@ -70,9 +70,9 @@ FIFO (этап A): `{fifo_dir}/stream_{port}.ts`; запись из `air.Control
 
 - **Package / activity:** `com.voxel.mediastream` / `.MainActivity`.
 - **Источник в репо:** `deploy/voxel-release-1.1.11.apk` (нужен `install-stations.sh`, когда файла ещё нет на мини-ПК или передан `-f`).
-- **Путь APK на ПК:** `voxel_apk` (деплой копирует в `/home/voxel/apk/voxel-mediastream.apk`, если файла там нет; `-f` перезаписывает; `0644`, владелец `voxel`, `/home/voxel` с `o+x` для чтения `mediateca`).
+- **Путь APK на ПК:** `voxel_apk` (деплой копирует в `/home/voxel/apk/voxel-mediastream.apk`, если файла там нет; `-f` перезаписывает; `0644`, владелец `voxel`, `/home/voxel` с `o+x` для чтения `mediateca`). Рядом деплой всегда кладёт `/home/voxel/apk/player_update` (`0755`): скрипт обновляет плеер на всех ТВ и приставках станции, при несовместимой подписи сначала делает `adb uninstall`.
 - **HTTP API** на `:8989`: health / status / start_stream / restart_stream / stop / restart / set_orientation / get_orientation / get_volume (`internal/tv/agent.go`). `/api/sleep` станция не вызывает. Портрет ролика станция задаёт только через `set_orientation`; системный `user_rotation` через ADB не выставляет. Если агент отвечает, а после `start_stream` `playing` так и не стал `true`, станция поднимает `MainActivity` через `adb shell am start` с URL канала и снова ждёт `playing`.
-- **Install мини-ПК:** копирует APK на диск; **не** делает `adb install` на ТВ (ТВ могут быть offline).
+- **Install мини-ПК:** копирует APK и `player_update` на диск; **не** делает `adb install` на ТВ (ТВ могут быть offline). Обновление плееров на месте: `~/apk/player_update`.
 - **`fetch_screens`:** после чтения leases станция оставляет только Android TV (`adb connect` и `ro.build.characteristics` содержит `tv` или `mbx`). Токен `tv` → `device_kind=tv`, `mbx` → `mediabox`; значение уходит в `command_results` и кэшируется для telemetry (не на каждом tick). Роутер и прочие DHCP-клиенты в список экранов и на хаб не попадают. Найденный ТВ, чей IP ещё не записан в `/etc/dnsmasq.static`, дописывается туда строкой `mac,ip`. На оставшихся ТВ — `pm path`; если пакета нет или `/api/health` вернул не `1.1.11` — `adb install -r` с локального `voxel_apk`. Ошибки ADB не роняют discovery.
 
 ### 2.6. NTP-клиент (chrony или systemd-timesyncd)

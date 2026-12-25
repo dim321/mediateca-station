@@ -1,0 +1,211 @@
+#!/bin/sh
+set -eu
+
+# Update Voxel player on every Android TV and mediabox attached to this station.
+# Compatible packages are replaced with adb install -r. A signature mismatch
+# (INSTALL_FAILED_UPDATE_INCOMPATIBLE) uninstalls the old package first.
+
+PACKAGE=com.voxel.mediastream
+ACTIVITY=com.voxel.mediastream/.MainActivity
+TARGET_VERSION=${PLAYER_UPDATE_VERSION:-1.1.11}
+HEALTH_TRIES=${PLAYER_UPDATE_HEALTH_TRIES:-10}
+SLEEP_SECS=${PLAYER_UPDATE_SLEEP:-1}
+ADB_PORT=5555
+HEALTH_PORT=8989
+
+script_dir=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
+APK=${PLAYER_UPDATE_APK:-$script_dir/voxel-mediastream.apk}
+LEASES=${PLAYER_UPDATE_LEASES:-/var/lib/misc/dnsmasq.leases}
+STATIC=${PLAYER_UPDATE_STATIC:-/etc/dnsmasq.static}
+
+usage() {
+	echo "usage: $0" >&2
+	echo "updates $PACKAGE on TVs and mediaboxes connected to this station" >&2
+}
+
+if [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ]; then
+	usage
+	exit 0
+fi
+if [ $# -gt 0 ]; then
+	usage
+	exit 2
+fi
+
+if [ ! -f "$APK" ]; then
+	echo "missing $APK" >&2
+	exit 2
+fi
+if ! command -v adb >/dev/null 2>&1; then
+	echo "adb not found" >&2
+	exit 2
+fi
+if ! command -v curl >/dev/null 2>&1; then
+	echo "curl not found" >&2
+	exit 2
+fi
+
+is_ipv4() {
+	printf '%s\n' "$1" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$'
+}
+
+collect_ips() {
+	if [ -r "$LEASES" ]; then
+		awk 'NF >= 3 { print $3 }' "$LEASES"
+	fi
+	if [ -r "$STATIC" ]; then
+		awk -F, 'NF >= 2 { print $2 }' "$STATIC"
+	fi
+	if [ -n "${PLAYER_UPDATE_NEIGH+x}" ]; then
+		if [ -f "$PLAYER_UPDATE_NEIGH" ]; then
+			awk '/^[0-9]+\./ && $0 !~ /FAILED/ { print $1 }' "$PLAYER_UPDATE_NEIGH"
+		fi
+	else
+		ip neigh show 2>/dev/null | awk '/^[0-9]+\./ && $0 !~ /FAILED/ { print $1 }'
+		if [ -r /proc/net/arp ]; then
+			awk 'NR > 1 && $1 ~ /^[0-9]+\./ { print $1 }' /proc/net/arp
+		fi
+	fi
+	adb devices 2>/dev/null | awk 'NR > 1 && $2 == "device" { sub(/:5555$/, "", $1); print $1 }'
+}
+
+device_kind() {
+	raw=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | tr -d '\r')
+	oldifs=$IFS
+	IFS=,
+	# shellcheck disable=SC2086
+	set -- $raw
+	IFS=$oldifs
+	kind=""
+	for token in "$@"; do
+		token=$(printf '%s' "$token" | tr -d '[:space:]')
+		case $token in
+		tv) kind=tv ;;
+		mbx)
+			if [ "$kind" != tv ]; then
+				kind=mediabox
+			fi
+			;;
+		esac
+	done
+	printf '%s\n' "$kind"
+}
+
+health_version() {
+	ip=$1
+	health=$(curl -sS -m 3 "http://$ip:$HEALTH_PORT/api/health" 2>/dev/null || true)
+	printf '%s\n' "$health" | sed -n 's/.*"version":"\([^"]*\)".*/\1/p'
+}
+
+wait_health() {
+	ip=$1
+	i=1
+	while [ "$i" -le "$HEALTH_TRIES" ]; do
+		ver=$(health_version "$ip")
+		if [ "$ver" = "$TARGET_VERSION" ]; then
+			return 0
+		fi
+		if [ "$SLEEP_SECS" != 0 ]; then
+			sleep "$SLEEP_SECS"
+		fi
+		i=$((i + 1))
+	done
+	return 1
+}
+
+install_apk() {
+	serial=$1
+	out=""
+	if out=$(adb -s "$serial" install -r "$APK" 2>&1); then
+		printf '%s\n' "$out"
+		return 0
+	fi
+	printf '%s\n' "$out"
+	case $out in
+	*INSTALL_FAILED_UPDATE_INCOMPATIBLE* | *"signatures do not match"*)
+		echo "$serial: signature mismatch, uninstalling $PACKAGE"
+		if ! adb -s "$serial" uninstall "$PACKAGE"; then
+			return 1
+		fi
+		adb -s "$serial" install -r "$APK"
+		;;
+	*)
+		return 1
+		;;
+	esac
+}
+
+update_one() {
+	ip=$1
+	serial="$ip:$ADB_PORT"
+	if command -v timeout >/dev/null 2>&1; then
+		timeout 8 adb connect "$serial" >/dev/null 2>&1 || true
+	else
+		adb connect "$serial" >/dev/null 2>&1 || true
+	fi
+	state=$(adb -s "$serial" get-state 2>/dev/null | tr -d '\r' || true)
+	if [ "$state" != device ]; then
+		echo "$ip: adb connect failed" >&2
+		return 1
+	fi
+	chars=$(adb -s "$serial" shell getprop ro.build.characteristics 2>/dev/null || true)
+	kind=$(device_kind "$chars")
+	if [ -z "$kind" ]; then
+		echo "$ip: skip, not a TV or mediabox"
+		return 2
+	fi
+
+	ver=$(health_version "$ip")
+	if [ "$ver" = "$TARGET_VERSION" ]; then
+		echo "$ip: $kind already $TARGET_VERSION"
+		return 0
+	fi
+
+	echo "$ip: $kind updating ${ver:-unknown} -> $TARGET_VERSION"
+	if ! install_apk "$serial"; then
+		echo "$ip: install failed" >&2
+		return 1
+	fi
+	adb -s "$serial" shell am start -n "$ACTIVITY" >/dev/null 2>&1 || true
+	if ! wait_health "$ip"; then
+		echo "$ip: health is not $TARGET_VERSION" >&2
+		return 1
+	fi
+	echo "$ip: $kind now $TARGET_VERSION"
+}
+
+ips=$(collect_ips | awk 'NF && !seen[$1]++ { print $1 }')
+android=0
+failed=0
+updated=0
+skipped=0
+
+for ip in $ips; do
+	if ! is_ipv4 "$ip"; then
+		continue
+	fi
+	rc=0
+	update_one "$ip" || rc=$?
+	case $rc in
+	0)
+		android=$((android + 1))
+		updated=$((updated + 1))
+		;;
+	2)
+		skipped=$((skipped + 1))
+		;;
+	*)
+		failed=$((failed + 1))
+		;;
+	esac
+done
+
+if [ "$android" = 0 ] && [ "$failed" = 0 ]; then
+	echo "no Android TV or mediabox found" >&2
+	exit 1
+fi
+
+echo "done: updated_or_current=$updated failed=$failed skipped_non_android=$skipped"
+if [ "$failed" -gt 0 ]; then
+	exit 1
+fi

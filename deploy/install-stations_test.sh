@@ -259,6 +259,23 @@ grep -qx 'keep-me' "$wg_dest/wg0.conf" || fail "existing wg0.conf was overwritte
 [ "$(apk_copy_action 1 1)" = copy ] || fail "force copies existing apk"
 [ "$(apk_skip_message 192.168.1.204)" = "192.168.1.204: /home/voxel/apk/voxel-mediastream.apk уже есть, копирование пропускается" ] || fail "skip message"
 
+[ "$DEFAULT_PLAYER_UPDATE" = /home/voxel/apk/player_update ] || fail "player_update remote path"
+fake_root=$(mktemp -d)
+mkdir -p "$fake_root/deploy"
+if require_repo_player_update "$fake_root" >/dev/null 2>"$tmp/upd-err"; then
+  fail "require_repo_player_update must fail without deploy/player_update"
+fi
+grep -q 'deploy/player_update' "$tmp/upd-err" || fail "missing player_update error text"
+printf '%s\n' '#!/bin/sh' >"$fake_root/deploy/player_update"
+got_upd=$(require_repo_player_update "$fake_root") || fail "require_repo_player_update with file"
+[ "$got_upd" = "$fake_root/deploy/player_update" ] || fail "player_update path: $got_upd"
+rm -rf "$fake_root"
+got_upd=$(require_repo_player_update "$(pwd)") || fail "repo player_update"
+[ "$got_upd" = "$(pwd)/deploy/player_update" ] || fail "repo player_update path: $got_upd"
+grep -q 'DEFAULT_PLAYER_UPDATE=/home/voxel/apk/player_update' ./deploy/install-stations.sh || fail "install must place player_update in ~/apk"
+grep -q 'require_repo_player_update' ./deploy/install-stations.sh || fail "install must require repo player_update"
+grep -q 'install -m 0755 .*player_update' ./deploy/install-stations.sh || fail "install must copy player_update as executable"
+
 parse_install_args -f "$tmp/inv"
 [ "$force_apk" = 1 ] || fail "force flag"
 [ "$inv" = "$tmp/inv" ] || fail "inventory after -f"

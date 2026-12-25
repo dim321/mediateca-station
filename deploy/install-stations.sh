@@ -13,7 +13,9 @@ SSH_USER=voxel
 SSH_PORT=22
 TAB=$(printf '\t')
 DEFAULT_VOXEL_APK=/home/voxel/apk/voxel-mediastream.apk
+DEFAULT_PLAYER_UPDATE=/home/voxel/apk/player_update
 REPO_VOXEL_APK_REL=deploy/voxel-release-1.1.11.apk
+REPO_PLAYER_UPDATE_REL=deploy/player_update
 
 validate_token() {
 	token=$1
@@ -919,6 +921,16 @@ ensure_repo_apk() {
 	printf '%s\n' "$repo_apk"
 }
 
+require_repo_player_update() {
+	repo_root=$1
+	upd_src=$repo_root/$REPO_PLAYER_UPDATE_REL
+	if [ ! -f "$upd_src" ]; then
+		echo "missing $upd_src — commit player update script as $REPO_PLAYER_UPDATE_REL before install" >&2
+		return 1
+	fi
+	printf '%s\n' "$upd_src"
+}
+
 parse_install_args() {
 	force_apk=0
 	inv=
@@ -1047,6 +1059,21 @@ install_one() {
 		fi
 	fi
 
+	echo "==> $ip ($SSH_USER): player_update"
+	stage=player_update
+	upd_src=$(require_repo_player_update "$repo_root") || {
+		echo "failed $ip $stage" >&2
+		return 1
+	}
+	if ! scp $ssh_opts "$upd_src" "${SSH_USER}@${ip}:/tmp/player_update.new"; then
+		echo "failed $ip $stage" >&2
+		return 1
+	fi
+	if ! ssh $ssh_opts "${SSH_USER}@${ip}" "sudo install -d -m 0755 -o voxel -g voxel /home/voxel/apk && sudo chmod o+x /home/voxel && sudo install -m 0755 -o voxel -g voxel /tmp/player_update.new $DEFAULT_PLAYER_UPDATE && rm -f /tmp/player_update.new"; then
+		echo "failed $ip $stage" >&2
+		return 1
+	fi
+
 	echo "==> $ip ($SSH_USER): config"
 	stage=config
 	local_config=$(umask 077; mktemp "${TMPDIR:-/tmp}/mediateca-config.XXXXXX")
@@ -1172,6 +1199,7 @@ main() {
 	if [ "$force_apk" = 1 ]; then
 		apk_src=$(ensure_repo_apk) || exit 1
 	fi
+	require_repo_player_update "$repo_root" >/dev/null || exit 1
 	tmpbin=$(mktemp "${TMPDIR:-/tmp}/mediateca-station.XXXXXX")
 	trap 'rm -f "$tmpbin"' EXIT
 

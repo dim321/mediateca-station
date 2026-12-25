@@ -128,14 +128,27 @@ func (f *fakeHub) UploadArtifact(context.Context, string, io.Reader, string) err
 }
 
 type fakePlayer struct {
-	mu     sync.Mutex
-	starts int
-	stops  int
-	err    error
-	urls   []string
+	mu        sync.Mutex
+	starts    int
+	stops     int
+	err       error
+	urls      []string
+	startHold func(serial string)
 }
 
-func (f *fakePlayer) Start(_ context.Context, _, mediaURL, _ string) error {
+func (f *fakePlayer) Start(ctx context.Context, serial, mediaURL, _ string) error {
+	if f.startHold != nil {
+		holdDone := make(chan struct{})
+		go func() {
+			f.startHold(serial)
+			close(holdDone)
+		}()
+		select {
+		case <-holdDone:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.starts++
@@ -164,9 +177,18 @@ type fakeAir struct {
 	startHold func(req air.StartReq)
 }
 
-func (f *fakeAir) Start(_ context.Context, req air.StartReq) error {
+func (f *fakeAir) Start(ctx context.Context, req air.StartReq) error {
 	if f.startHold != nil {
-		f.startHold(req)
+		holdDone := make(chan struct{})
+		go func() {
+			f.startHold(req)
+			close(holdDone)
+		}()
+		select {
+		case <-holdDone:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -185,6 +207,12 @@ func (f *fakeAir) recordedStarts() []air.StartReq {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]air.StartReq(nil), f.starts...)
+}
+
+func (f *fakeAir) stopCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.stops
 }
 
 func (f *fakeAir) startedScreen(screenID int) bool {
@@ -294,8 +322,31 @@ func newTestAgent(t *testing.T, cfg config.File, h *fakeHub, p *fakePlayer) (*Ag
 	a.probeDeviceKind = func(context.Context, string) (string, error) { return config.DeviceKindTV, nil }
 	a.pinStaticDHCP = func(string, string) error { return nil }
 	a.setOrientationFn = func(context.Context, string, string) error { return nil }
-	t.Cleanup(a.waitCacheIdle)
+	t.Cleanup(func() {
+		a.stopWorkers()
+		a.waitCacheIdle()
+	})
 	return a, buf
+}
+
+func waitTick(t *testing.T, a *Agent) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		a.screenWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("screen workers did not finish")
+	}
+}
+
+func tickWait(t *testing.T, a *Agent) {
+	t.Helper()
+	a.tick(context.Background())
+	waitTick(t, a)
 }
 
 func waitCache(t *testing.T, a *Agent) {
@@ -322,7 +373,7 @@ func TestTickVoxelPathUsesAir(t *testing.T) {
 	a.air = fa
 	a.now = func() time.Time { return start }
 	a.pkg = ptrPkg(pkgAt(start, 19, []int{7}))
-	a.tick(context.Background())
+	tickWait(t, a)
 	if p.starts != 0 || p.stops != 0 {
 		t.Fatalf("player starts=%d stops=%d", p.starts, p.stops)
 	}
@@ -349,7 +400,7 @@ func TestTickJoinSecondScreenEnqueuesPlayEvent(t *testing.T) {
 	a.air = fa
 	a.now = func() time.Time { return start }
 	a.pkg = ptrPkg(pkgAt(start, 19, []int{7, 8}))
-	a.tick(context.Background())
+	tickWait(t, a)
 	if len(fa.starts) != 2 {
 		t.Fatalf("air starts=%d log=%s", len(fa.starts), buf.String())
 	}
@@ -412,6 +463,7 @@ func TestPromotePackageWhileAirStartBlocks(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("tick did not finish after Start release")
 	}
+	waitTick(t, a)
 }
 
 func TestTickBlockedStartDoesNotDelaySiblingScreen(t *testing.T) {
@@ -473,12 +525,528 @@ func TestTickBlockedStartDoesNotDelaySiblingScreen(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("tick did not finish after releasing screen 7")
 	}
+	waitTick(t, a)
 	starts := fa.recordedStarts()
 	if len(starts) != 2 {
 		t.Fatalf("air starts=%d log=%s", len(starts), buf.String())
 	}
 	if !a.queue.Played("7:19:2026-09-02T02:00:00Z") || !a.queue.Played("8:19:2026-09-02T02:00:00Z") {
 		t.Fatal("play event missing after blocked sibling start")
+	}
+}
+
+func TestLoopSiblingStartHoldDoesNotDelayLaterCovering(t *testing.T) {
+	dir := t.TempDir()
+	seedReady(t, dir, 19, "/clip.ts")
+	start := time.Now().UTC().Truncate(time.Second)
+	screen7At := start.Format(time.RFC3339)
+	screen8At := start.Add(time.Second).Format(time.RFC3339)
+	pkg := hub.Package{
+		HeaderETag: `"v1"`,
+		Entries: []hub.Entry{
+			{Position: 1, StartsAt: &screen7At, DurationSeconds: 30, ScreenIDs: []int{7},
+				Media: hub.Media{ID: 19, URL: "/clip.ts", MimeType: "video/mp2t"}},
+			{Position: 2, StartsAt: &screen8At, DurationSeconds: 10, ScreenIDs: []int{8},
+				Media: hub.Media{ID: 19, URL: "/clip.ts", MimeType: "video/mp2t"}},
+		},
+	}
+	writeDiskPackage(t, dir, pkg)
+
+	entered7 := make(chan struct{})
+	release7 := make(chan struct{})
+	fa := &fakeAir{startHold: func(req air.StartReq) {
+		if req.ScreenID != 7 {
+			return
+		}
+		select {
+		case <-entered7:
+		default:
+			close(entered7)
+		}
+		<-release7
+	}}
+	cfg := voxelTestCfg(dir)
+	cfg.PollInterval = time.Hour
+	cfg.Screens = append(cfg.Screens, config.Screen{ScreenID: 8, ADBSerial: "192.168.1.22:5555", StreamPort: 8092})
+	h := &fakeHub{
+		cfg:    hub.Config{Screens: []hub.Screen{{ID: 7}, {ID: 8}}},
+		pkg:    pkg,
+		notMod: true,
+		post:   201,
+	}
+	a, buf := newTestAgent(t, cfg, h, &fakePlayer{})
+	a.air = fa
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- a.loop(ctx) }()
+
+	select {
+	case <-entered7:
+	case <-time.After(2 * time.Second):
+		close(release7)
+		cancel()
+		<-done
+		t.Fatal("screen 7 Start did not block")
+	}
+
+	deadline := start.Add(2*time.Second + 500*time.Millisecond)
+	for !fa.startedScreen(8) && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	started8 := fa.startedScreen(8)
+	close(release7)
+	cancel()
+	<-done
+	if !started8 {
+		t.Fatalf("screen 8 did not start while screen 7 Start was held log=%s", buf.String())
+	}
+}
+
+func TestTickReturnsWhileStartBlocked(t *testing.T) {
+	dir := t.TempDir()
+	start := time.Date(2026, 9, 2, 2, 0, 0, 0, time.UTC)
+	seedReady(t, dir, 19, "/clip.ts")
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	fa := &fakeAir{startHold: func(air.StartReq) {
+		select {
+		case <-entered:
+		default:
+			close(entered)
+		}
+		<-release
+	}}
+	a, _ := newTestAgent(t, voxelTestCfg(dir), &fakeHub{}, &fakePlayer{})
+	a.air = fa
+	a.now = func() time.Time { return start }
+	a.pkg = ptrPkg(pkgAt(start, 19, []int{7}))
+
+	tickDone := make(chan struct{})
+	go func() {
+		a.tick(context.Background())
+		close(tickDone)
+	}()
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		close(release)
+		t.Fatal("air.Start did not block")
+	}
+	select {
+	case <-tickDone:
+	case <-time.After(200 * time.Millisecond):
+		close(release)
+		t.Fatal("tick waited for air.Start")
+	}
+	close(release)
+}
+
+func TestTickInFlightStartIsNotDuplicated(t *testing.T) {
+	dir := t.TempDir()
+	start := time.Date(2026, 9, 2, 2, 0, 0, 0, time.UTC)
+	seedReady(t, dir, 19, "/clip.ts")
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var starts atomic.Int32
+	fa := &fakeAir{startHold: func(air.StartReq) {
+		starts.Add(1)
+		select {
+		case <-entered:
+		default:
+			close(entered)
+		}
+		<-release
+	}}
+	a, _ := newTestAgent(t, voxelTestCfg(dir), &fakeHub{}, &fakePlayer{})
+	a.air = fa
+	a.now = func() time.Time { return start }
+	a.pkg = ptrPkg(pkgAt(start, 19, []int{7}))
+
+	go a.tick(context.Background())
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		close(release)
+		t.Fatal("air.Start did not block")
+	}
+	secondDone := make(chan struct{})
+	go func() {
+		a.tick(context.Background())
+		close(secondDone)
+	}()
+	select {
+	case <-secondDone:
+	case <-time.After(200 * time.Millisecond):
+		close(release)
+		t.Fatal("second tick waited for in-flight Start")
+	}
+	time.Sleep(50 * time.Millisecond)
+	got := starts.Load()
+	close(release)
+	if got != 1 {
+		t.Fatalf("air.Start calls=%d want 1 while covering is in flight", got)
+	}
+}
+
+func TestStopCancelsHeldStartWithoutPlayEvent(t *testing.T) {
+	dir := t.TempDir()
+	seedReady(t, dir, 19, "/clip.ts")
+	start := time.Now().UTC().Truncate(time.Second)
+	raw := start.Format(time.RFC3339)
+	pkg := hub.Package{
+		HeaderETag: `"v1"`,
+		Entries: []hub.Entry{{
+			Position: 1, StartsAt: &raw, DurationSeconds: 1, ScreenIDs: []int{7},
+			Media: hub.Media{ID: 19, URL: "/clip.ts", MimeType: "video/mp2t"},
+		}},
+	}
+	writeDiskPackage(t, dir, pkg)
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	fa := &fakeAir{startHold: func(air.StartReq) {
+		select {
+		case <-entered:
+		default:
+			close(entered)
+		}
+		<-release
+	}}
+	cfg := voxelTestCfg(dir)
+	cfg.PollInterval = time.Hour
+	h := &fakeHub{
+		cfg:    hub.Config{Screens: []hub.Screen{{ID: 7}}},
+		pkg:    pkg,
+		notMod: true,
+		post:   201,
+	}
+	a, buf := newTestAgent(t, cfg, h, &fakePlayer{})
+	a.air = fa
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- a.loop(ctx) }()
+
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		close(release)
+		cancel()
+		<-done
+		t.Fatal("air.Start did not block")
+	}
+
+	deadline := start.Add(1500 * time.Millisecond)
+	for fa.stopCount() == 0 && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	stops := fa.stopCount()
+	played := a.queue.Played("7:19:" + raw)
+	close(release)
+	cancel()
+	<-done
+	if stops == 0 {
+		t.Fatalf("held start was not stopped after covering ended log=%s", buf.String())
+	}
+	if played {
+		t.Fatal("cancelled start enqueued a play event")
+	}
+}
+
+func TestLabPlayerHoldDoesNotDelaySiblingSerial(t *testing.T) {
+	dir := t.TempDir()
+	seedReady(t, dir, 19, "/clip.ts")
+	start := time.Now().UTC().Truncate(time.Second)
+	firstAt := start.Format(time.RFC3339)
+	secondAt := start.Add(time.Second).Format(time.RFC3339)
+	pkg := hub.Package{
+		HeaderETag: `"v1"`,
+		Entries: []hub.Entry{
+			{Position: 1, StartsAt: &firstAt, DurationSeconds: 30, ScreenIDs: []int{7},
+				Media: hub.Media{ID: 19, URL: "/clip.ts", MimeType: "video/mp2t"}},
+			{Position: 2, StartsAt: &secondAt, DurationSeconds: 10, ScreenIDs: []int{8},
+				Media: hub.Media{ID: 19, URL: "/clip.ts", MimeType: "video/mp2t"}},
+		},
+	}
+	writeDiskPackage(t, dir, pkg)
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	p := &fakePlayer{startHold: func(serial string) {
+		if serial != "192.168.1.21:5555" {
+			return
+		}
+		select {
+		case <-entered:
+		default:
+			close(entered)
+		}
+		<-release
+	}}
+	cfg := testCfg(dir)
+	cfg.PollInterval = time.Hour
+	cfg.Screens = append(cfg.Screens, config.Screen{ScreenID: 8, ADBSerial: "192.168.1.22:5555"})
+	h := &fakeHub{
+		cfg:    hub.Config{Screens: []hub.Screen{{ID: 7, ADBSerial: "192.168.1.21:5555"}, {ID: 8, ADBSerial: "192.168.1.22:5555"}}},
+		pkg:    pkg,
+		notMod: true,
+		post:   201,
+	}
+	a, buf := newTestAgent(t, cfg, h, p)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- a.loop(ctx) }()
+
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		close(release)
+		cancel()
+		<-done
+		t.Fatal("screen 7 player.Start did not block")
+	}
+	deadline := start.Add(2*time.Second + 500*time.Millisecond)
+	for p.startCount() < 1 && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	starts := p.startCount()
+	close(release)
+	cancel()
+	<-done
+	if starts < 1 {
+		t.Fatalf("starts=%d want sibling start while screen 7 held log=%s", starts, buf.String())
+	}
+}
+
+func TestLoopDrainHoldDoesNotDelayNextCovering(t *testing.T) {
+	dir := t.TempDir()
+	seedReady(t, dir, 19, "/clip.ts")
+	start := time.Now().UTC().Truncate(time.Second)
+	firstAt := start.Format(time.RFC3339)
+	secondAt := start.Add(3 * time.Second).Format(time.RFC3339)
+	pkg := hub.Package{
+		HeaderETag: `"v1"`,
+		Entries: []hub.Entry{
+			{Position: 1, StartsAt: &firstAt, DurationSeconds: 1, ScreenIDs: []int{7},
+				Media: hub.Media{ID: 19, URL: "/clip.ts", MimeType: "video/mp2t"}},
+			{Position: 2, StartsAt: &secondAt, DurationSeconds: 10, ScreenIDs: []int{7},
+				Media: hub.Media{ID: 19, URL: "/clip.ts", MimeType: "video/mp2t"}},
+		},
+	}
+	writeDiskPackage(t, dir, pkg)
+
+	hold := make(chan struct{})
+	h := &fakeHub{
+		cfg:      hub.Config{Screens: []hub.Screen{{ID: 7, ADBSerial: "192.168.1.21:5555"}}},
+		pkg:      pkg,
+		notMod:   true,
+		post:     201,
+		postHold: func() { <-hold },
+	}
+	p := &fakePlayer{}
+	cfg := testCfg(dir)
+	cfg.PollInterval = time.Hour
+	a, buf := newTestAgent(t, cfg, h, p)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- a.loop(ctx) }()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for p.startCount() == 0 && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if p.startCount() == 0 {
+		close(hold)
+		cancel()
+		<-done
+		t.Fatal("first covering did not start")
+	}
+
+	secondDeadline := start.Add(4*time.Second + 500*time.Millisecond)
+	for p.startCount() < 2 && time.Now().Before(secondDeadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	starts := p.startCount()
+	close(hold)
+	cancel()
+	<-done
+	if starts < 2 {
+		t.Fatalf("starts=%d want 2 while play-event POST is held log=%s", starts, buf.String())
+	}
+}
+
+func TestLoopStartPostsPlayEventOnce(t *testing.T) {
+	dir := t.TempDir()
+	seedReady(t, dir, 19, "/clip.ts")
+	start := time.Now().UTC().Truncate(time.Second)
+	pkg := pkgAt(start, 19, []int{7})
+	writeDiskPackage(t, dir, pkg)
+	h := &fakeHub{
+		cfg:    hub.Config{Screens: []hub.Screen{{ID: 7, ADBSerial: "192.168.1.21:5555"}}},
+		pkg:    pkg,
+		notMod: true,
+		post:   201,
+	}
+	p := &fakePlayer{}
+	cfg := testCfg(dir)
+	cfg.PollInterval = time.Hour
+	a, buf := newTestAgent(t, cfg, h, p)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- a.loop(ctx) }()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		_, media := h.playPosts()
+		if p.startCount() == 1 && len(media) == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			cancel()
+			<-done
+			t.Fatalf("start=%d posts=%v log=%s", p.startCount(), media, buf.String())
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	time.Sleep(300 * time.Millisecond)
+	_, media := h.playPosts()
+	cancel()
+	<-done
+	if len(media) != 1 {
+		t.Fatalf("posts=%v want one play event", media)
+	}
+}
+
+func TestLoopDrain401PausesUntilSuccessfulPoll(t *testing.T) {
+	dir := t.TempDir()
+	seedReady(t, dir, 19, "/clip.ts")
+	start := time.Now().UTC().Truncate(time.Second)
+	pkg := pkgAt(start, 19, []int{7})
+	writeDiskPackage(t, dir, pkg)
+	pollHold := make(chan struct{})
+	h := &fakeHub{
+		cfg:     hub.Config{Screens: []hub.Screen{{ID: 7, ADBSerial: "192.168.1.21:5555"}}},
+		pkg:     pkg,
+		post:    401,
+		cfgHold: pollHold,
+	}
+	p := &fakePlayer{}
+	cfg := testCfg(dir)
+	cfg.PollInterval = 50 * time.Millisecond
+	a, buf := newTestAgent(t, cfg, h, p)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- a.loop(ctx) }()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for p.startCount() == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if p.startCount() != 1 {
+		close(pollHold)
+		cancel()
+		<-done
+		t.Fatalf("playback did not continue after 401 log=%s", buf.String())
+	}
+	deadline = time.Now().Add(time.Second)
+	for !a.isReportPaused() && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !a.isReportPaused() {
+		close(pollHold)
+		cancel()
+		<-done
+		t.Fatal("drain 401 did not pause reporting")
+	}
+	_, media := h.playPosts()
+	if len(media) != 1 {
+		close(pollHold)
+		cancel()
+		<-done
+		t.Fatalf("401 posts=%v want one attempt", media)
+	}
+
+	h.mu.Lock()
+	h.post = 201
+	h.mu.Unlock()
+	close(pollHold)
+
+	deadline = time.Now().Add(2 * time.Second)
+	for {
+		_, media = h.playPosts()
+		if !a.isReportPaused() && len(media) >= 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			cancel()
+			<-done
+			t.Fatalf("paused=%v posts=%v after successful poll", a.isReportPaused(), media)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	cancel()
+	<-done
+}
+
+func TestLoopPackageErrorDrainDoesNotBlockCovering(t *testing.T) {
+	dir := t.TempDir()
+	seedReady(t, dir, 19, "/clip.ts")
+	start := time.Now().UTC().Truncate(time.Second)
+	pkg := pkgAt(start, 19, []int{7})
+	writeDiskPackage(t, dir, pkg)
+	hold := make(chan struct{})
+	h := &fakeHub{
+		cfg:      hub.Config{Screens: []hub.Screen{{ID: 7, ADBSerial: "192.168.1.21:5555"}}},
+		pkgErr:   errors.New("timeout"),
+		post:     201,
+		postHold: func() { <-hold },
+	}
+	p := &fakePlayer{}
+	cfg := testCfg(dir)
+	cfg.PollInterval = time.Hour
+	a, buf := newTestAgent(t, cfg, h, p)
+	ev := report.Event{ScreenID: 7, MediaAssetID: 19, StartedAt: start}
+	if err := a.queue.Enqueue(ev, "7:19:queued"); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- a.loop(ctx) }()
+
+	deadline := time.Now().Add(1500 * time.Millisecond)
+	for p.startCount() == 0 && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	started := p.startCount()
+	close(hold)
+	postDeadline := time.Now().Add(2 * time.Second)
+	for {
+		_, media := h.playPosts()
+		if len(media) >= 1 {
+			break
+		}
+		if time.Now().After(postDeadline) {
+			cancel()
+			<-done
+			t.Fatalf("queued event was not posted after package error log=%s", buf.String())
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	cancel()
+	<-done
+	if started != 1 {
+		t.Fatalf("starts=%d want 1 while drain held after package error log=%s", started, buf.String())
 	}
 }
 
@@ -501,9 +1069,9 @@ func TestTickSameMediaReopenEnqueuesNewStartsAt(t *testing.T) {
 	now := start
 	a.now = func() time.Time { return now }
 	a.pkg = ptrPkg(pkg)
-	a.tick(context.Background())
+	tickWait(t, a)
 	now = start.Add(10 * time.Second)
-	a.tick(context.Background())
+	tickWait(t, a)
 	if len(fa.starts) != 2 {
 		t.Fatalf("air starts=%d log=%s", len(fa.starts), buf.String())
 	}
@@ -529,7 +1097,7 @@ func TestTickHubWiringStartsAirWithoutYAMLScreens(t *testing.T) {
 	a.hubCfg = &hub.Config{Screens: []hub.Screen{
 		{ID: 7, ADBSerial: "192.168.33.182:5555", MAC: "78:53:33:4b:2c:29", StreamPort: 8091},
 	}}
-	a.tick(context.Background())
+	tickWait(t, a)
 	if len(fa.starts) != 1 {
 		t.Fatalf("air starts=%d log=%s", len(fa.starts), buf.String())
 	}
@@ -567,7 +1135,7 @@ func TestTickStartsAndDoesNotRepeat(t *testing.T) {
 	a, buf := newTestAgent(t, testCfg(dir), h, p)
 	a.now = func() time.Time { return start }
 	a.pkg = ptrPkg(pkgAt(start, 19, []int{7}))
-	a.tick(context.Background())
+	tickWait(t, a)
 	if p.starts != 1 || p.stops != 0 {
 		t.Fatalf("starts %d stops %d", p.starts, p.stops)
 	}
@@ -577,7 +1145,7 @@ func TestTickStartsAndDoesNotRepeat(t *testing.T) {
 	if !a.queue.Played("7:19:2026-09-02T02:00:00Z") {
 		t.Fatal("played key missing")
 	}
-	a.tick(context.Background())
+	tickWait(t, a)
 	if p.starts != 1 {
 		t.Fatalf("repeated start %d", p.starts)
 	}
@@ -597,7 +1165,7 @@ func TestMediaURLUsesHTTPPublic(t *testing.T) {
 	a, _ := newTestAgent(t, cfg, &fakeHub{}, p)
 	a.now = func() time.Time { return start }
 	a.pkg = ptrPkg(pkgAt(start, 19, []int{7}))
-	a.tick(context.Background())
+	tickWait(t, a)
 	if len(p.urls) != 1 || p.urls[0] != "http://10.0.0.8:8080/m/0123456789abcdef0123456789abcdef/19" {
 		t.Fatalf("url %v", p.urls)
 	}
@@ -611,7 +1179,7 @@ func TestFailedStartRetriesInsideWindow(t *testing.T) {
 	a, buf := newTestAgent(t, testCfg(dir), &fakeHub{}, p)
 	a.now = func() time.Time { return start }
 	a.pkg = ptrPkg(pkgAt(start, 19, []int{7}))
-	a.tick(context.Background())
+	tickWait(t, a)
 	if p.starts != 1 || p.stops != 1 {
 		t.Fatalf("starts %d stops %d", p.starts, p.stops)
 	}
@@ -619,7 +1187,7 @@ func TestFailedStartRetriesInsideWindow(t *testing.T) {
 		t.Fatal("failed start was marked played")
 	}
 	p.err = nil
-	a.tick(context.Background())
+	tickWait(t, a)
 	if p.starts != 2 {
 		t.Fatalf("starts %d", p.starts)
 	}
@@ -636,7 +1204,7 @@ func TestRestartMidClipDoesNotResume(t *testing.T) {
 	a, _ := newTestAgent(t, testCfg(dir), &fakeHub{}, p)
 	a.now = func() time.Time { return start.Add(5 * time.Second) }
 	a.pkg = ptrPkg(pkgAt(start, 19, []int{7}))
-	a.tick(context.Background())
+	tickWait(t, a)
 	if p.starts != 0 {
 		t.Fatalf("resumed mid clip starts=%d", p.starts)
 	}
@@ -653,7 +1221,7 @@ func TestPlayedFileBlocksStart(t *testing.T) {
 	a, _ := newTestAgent(t, testCfg(dir), &fakeHub{}, p)
 	a.now = func() time.Time { return start }
 	a.pkg = ptrPkg(pkgAt(start, 19, []int{7}))
-	a.tick(context.Background())
+	tickWait(t, a)
 	if p.starts != 0 {
 		t.Fatal("started despite played.json")
 	}
@@ -665,7 +1233,7 @@ func TestEmptyPackageStops(t *testing.T) {
 	a, _ := newTestAgent(t, testCfg(dir), &fakeHub{}, p)
 	a.onScreen = map[int]schedule.Key{7: {ScreenID: 7, MediaID: 19, StartsAt: "2026-09-02T02:00:00Z"}}
 	a.pkg = &hub.Package{}
-	a.tick(context.Background())
+	tickWait(t, a)
 	if p.stops != 1 {
 		t.Fatalf("stops %d", p.stops)
 	}
@@ -680,8 +1248,8 @@ func TestHubConfigBlocksUnlistedScreen(t *testing.T) {
 	a.now = func() time.Time { return start }
 	a.pkg = ptrPkg(pkgAt(start, 19, []int{7}))
 	a.hubCfg = &hub.Config{Screens: []hub.Screen{{ID: 8, Name: "Other", Orientation: "portrait"}}}
-	a.tick(context.Background())
-	a.tick(context.Background())
+	tickWait(t, a)
+	tickWait(t, a)
 	if p.starts != 0 {
 		t.Fatal("played a screen absent from hub config")
 	}
@@ -695,7 +1263,7 @@ func TestNoStoredConfigUsesLocalMap(t *testing.T) {
 	a, _ := newTestAgent(t, testCfg(dir), &fakeHub{}, p)
 	a.now = func() time.Time { return start }
 	a.pkg = ptrPkg(pkgAt(start, 19, []int{7}))
-	a.tick(context.Background())
+	tickWait(t, a)
 	if p.starts != 1 {
 		t.Fatal("local screen did not play")
 	}
@@ -815,6 +1383,7 @@ func TestPollPackageErrorReconcilesExistingPackageAndRunsAfterPoll(t *testing.T)
 	}
 
 	a.poll(context.Background())
+	a.drain(context.Background())
 	waitCache(t, a)
 
 	if !a.cache.Ready(105, "/clip-105.ts") {
@@ -873,6 +1442,7 @@ func TestPollPackageErrorWithoutPackageRunsAfterPollAndKeepsMedia(t *testing.T) 
 	}
 
 	a.poll(context.Background())
+	a.drain(context.Background())
 
 	if _, err := os.Stat(filepath.Join(dir, "media", "19")); err != nil {
 		t.Fatalf("existing media deleted without loaded package: %v", err)
@@ -1562,6 +2132,7 @@ func TestFetchScreensRetryDoesNotBlockPlayEvents(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("poll blocked on command_results")
 	}
+	a.drain(context.Background())
 	if len(h.posts) != 1 || h.posts[0] != 201 {
 		t.Fatalf("play posts %+v", h.posts)
 	}
@@ -2247,7 +2818,7 @@ func TestTickStartAppliesOrientationOnLabPath(t *testing.T) {
 		gotOrient = orientation
 		return nil
 	}
-	a.tick(context.Background())
+	tickWait(t, a)
 	if p.starts != 1 {
 		t.Fatalf("starts=%d", p.starts)
 	}
@@ -2414,7 +2985,7 @@ func TestPreviousPlaylistKeepsPlayingWhilePendingDownloads(t *testing.T) {
 	p := &fakePlayer{}
 	a, _ := newTestAgent(t, cfg, h, p)
 	a.now = func() time.Time { return start }
-	a.tick(context.Background())
+	tickWait(t, a)
 	if p.starts != 1 {
 		t.Fatalf("current playlist did not start: starts=%d", p.starts)
 	}
@@ -2426,7 +2997,7 @@ func TestPreviousPlaylistKeepsPlayingWhilePendingDownloads(t *testing.T) {
 		close(release)
 		t.Fatal("pending download did not start")
 	}
-	a.tick(context.Background())
+	tickWait(t, a)
 	if p.starts != 1 || p.stops != 0 {
 		t.Fatalf("previous playlist interrupted: starts=%d stops=%d", p.starts, p.stops)
 	}
@@ -2515,7 +3086,7 @@ func TestOfflineRestartUsesLastFullyCachedPlaylist(t *testing.T) {
 	}
 	a.poll(context.Background())
 	waitCache(t, a)
-	a.tick(context.Background())
+	tickWait(t, a)
 	if p.starts != 1 {
 		t.Fatalf("offline restart did not play last cached playlist: starts=%d", p.starts)
 	}
@@ -2546,7 +3117,7 @@ func TestEmptyPackageBecomesCurrent(t *testing.T) {
 	if a.currentPackage() == nil || len(a.currentPackage().Entries) != 0 {
 		t.Fatalf("empty package must become current: %+v", a.currentPackage())
 	}
-	a.tick(context.Background())
+	tickWait(t, a)
 	if p.stops != 1 {
 		t.Fatalf("empty current package must stop screens: stops=%d", p.stops)
 	}
@@ -2811,7 +3382,7 @@ func TestStoredV3CoveringFindsStartedClip(t *testing.T) {
 	p := &fakePlayer{}
 	a, _ := newTestAgent(t, testCfg(dir), &fakeHub{pkgErr: errors.New("offline")}, p)
 	a.now = func() time.Time { return start.Add(time.Second) }
-	a.tick(context.Background())
+	tickWait(t, a)
 	if p.starts != 1 {
 		t.Fatalf("started clip missing from covering: starts=%d", p.starts)
 	}
@@ -2833,7 +3404,7 @@ func TestV3NotFoundKeepsV2DiskAndLeavesEmptyDiskDark(t *testing.T) {
 	a, _ := newTestAgent(t, testCfg(dir), h, p)
 	a.now = func() time.Time { return start.Add(time.Second) }
 	a.poll(context.Background())
-	a.tick(context.Background())
+	tickWait(t, a)
 	if a.currentPackage() == nil || a.currentPackage().Entries[0].Media.ID != 19 {
 		t.Fatalf("404 dropped v2 package: %+v", a.currentPackage())
 	}
