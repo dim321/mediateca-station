@@ -177,12 +177,7 @@ func (p ScreenPlayer) applyOrientation(ctx context.Context, orientation *int) {
 	if orientation == nil || p.Agent == nil {
 		return
 	}
-	if err := p.Agent.SetOrientation(ctx, *orientation); err == nil {
-		return
-	}
-	if p.Dev != nil && p.Dev.Orientation != "" {
-		if err := p.Dev.SetDisplayOrientation(ctx, p.Dev.Orientation); err != nil && p.Log != nil {
-			p.Log.Error("display orientation", "serial", p.Dev.Serial, "orientation", p.Dev.Orientation, "err", err.Error())
-		}
+	if err := p.Agent.SetOrientation(ctx, *orientation); err != nil && p.Log != nil {
+		p.Log.Error("player orientation", "orientation", *orientation, "err", err.Error())
 	}
 }

@@ -209,11 +209,11 @@ func TestScreenPlayerAppliesAPIOrientation(t *testing.T) {
 		t.Fatalf("set_orientation=%q", setOrient)
 	}
 	if r.hasSubslice("settings", "put", "system", "user_rotation") {
-		t.Fatalf("ADB orientation must stay fallback: %v", r.calls)
+		t.Fatalf("system user_rotation must stay off: %v", r.calls)
 	}
 }
 
-func TestScreenPlayerFallsBackToADBOrientation(t *testing.T) {
+func TestScreenPlayerDoesNotRotateSystemWhenSetOrientationFails(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
@@ -240,8 +240,8 @@ func TestScreenPlayerFallsBackToADBOrientation(t *testing.T) {
 	if err := p.StartStream(context.Background(), "http://192.168.33.1:8091/", 1500); err != nil {
 		t.Fatal(err)
 	}
-	if !r.hasSubslice("settings", "put", "system", "user_rotation", "1") {
-		t.Fatalf("expected ADB fallback: %v", r.calls)
+	if r.hasSubslice("settings", "put", "system", "user_rotation") {
+		t.Fatalf("portrait must stay on Voxel set_orientation: %v", r.calls)
 	}
 }
 
