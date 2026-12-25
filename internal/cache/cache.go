@@ -103,7 +103,7 @@ func (c *Cache) Ready(id int, rawURL string) bool {
 }
 
 // signatureQueryKeys are presign fields that change when the hub refreshes
-// a media URL. They are not content identity: the v2 package has no
+// a media URL. They are not content identity: the package has no
 // checksum, size, or updated marker, so cache readiness uses media id
 // (the cache filename) plus the URL with these query keys removed.
 var signatureQueryKeys = map[string]struct{}{

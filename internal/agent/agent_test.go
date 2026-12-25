@@ -29,17 +29,18 @@ import (
 type fakeHub struct {
 	mu sync.Mutex
 
-	cfg         hub.Config
-	pkg         hub.Package
-	cfgErr      error
-	pkgErr      error
-	notMod      bool
-	posts       []int
-	postedMedia []int
-	post        int
-	cfgHold     <-chan struct{}
-	pkgHold     <-chan struct{}
-	postHold    func()
+	cfg           hub.Config
+	pkg           hub.Package
+	cfgErr        error
+	pkgErr        error
+	notMod        bool
+	lastNoneMatch string
+	posts         []int
+	postedMedia   []int
+	post          int
+	cfgHold       <-chan struct{}
+	pkgHold       <-chan struct{}
+	postHold      func()
 
 	commands       []hub.Command
 	fetchCmdErr    error
@@ -58,10 +59,13 @@ func (f *fakeHub) FetchConfig(context.Context) (hub.Config, error) {
 	return f.cfg, f.cfgErr
 }
 
-func (f *fakeHub) FetchPackage(context.Context, string) (hub.Package, bool, error) {
+func (f *fakeHub) FetchPackage(_ context.Context, ifNoneMatch string) (hub.Package, bool, error) {
 	if f.pkgHold != nil {
 		<-f.pkgHold
 	}
+	f.mu.Lock()
+	f.lastNoneMatch = ifNoneMatch
+	f.mu.Unlock()
 	return f.pkg, f.notMod, f.pkgErr
 }
 
@@ -2661,6 +2665,255 @@ func TestPendingPromotesWhenOnlySignatureChanges(t *testing.T) {
 	}
 	if !a.cache.Ready(19, today) {
 		t.Fatal("cached clip must stay ready after signature refresh")
+	}
+}
+
+func TestUpgradeBootSendsEmptyIfNoneMatch(t *testing.T) {
+	dir := t.TempDir()
+	start := time.Date(2026, 9, 2, 2, 0, 5, 0, time.UTC)
+	seedMedia(t, dir, 19, "/clip.ts")
+	writeDiskPackage(t, dir, pkgAt(start, 19, []int{7}))
+	h := &fakeHub{pkgErr: errors.New("offline")}
+	a, _ := newTestAgent(t, testCfg(dir), h, &fakePlayer{})
+	a.poll(context.Background())
+	if h.lastNoneMatch != "" {
+		t.Fatalf("If-None-Match %q, want empty until first v3 accept", h.lastNoneMatch)
+	}
+	if a.currentPackage() == nil || a.currentPackage().Entries[0].Media.ID != 19 {
+		t.Fatalf("v2 disk package lost: %+v", a.currentPackage())
+	}
+}
+
+func TestFirstV3NotModifiedKeepsV2Package(t *testing.T) {
+	dir := t.TempDir()
+	start := time.Date(2026, 9, 2, 2, 0, 5, 0, time.UTC)
+	seedMedia(t, dir, 19, "/clip.ts")
+	writeDiskPackage(t, dir, pkgAt(start, 19, []int{7}))
+	h := &fakeHub{notMod: true}
+	a, _ := newTestAgent(t, testCfg(dir), h, &fakePlayer{})
+	a.setReportPaused(true)
+	a.poll(context.Background())
+	if a.currentPackage() == nil || a.currentPackage().HeaderETag != `"v1"` {
+		t.Fatalf("304 before v3 marker replaced package: %+v", a.currentPackage())
+	}
+	if !a.isReportPaused() {
+		t.Fatal("304 before first v3 accept cleared the reporting pause")
+	}
+}
+
+func TestFirstV3PendingKeepsV2Current(t *testing.T) {
+	dir := t.TempDir()
+	start := time.Date(2026, 9, 2, 2, 0, 5, 0, time.UTC)
+	seedMedia(t, dir, 19, "/clip.ts")
+	writeDiskPackage(t, dir, pkgAt(start, 19, []int{7}))
+	nextRaw := start.UTC().Format(time.RFC3339)
+	h := &fakeHub{pkg: hub.Package{
+		HeaderETag: `"v3"`,
+		Entries: []hub.Entry{{
+			Position:        1,
+			StartsAt:        &nextRaw,
+			DurationSeconds: 30,
+			ScreenIDs:       []int{7},
+			Media:           hub.Media{ID: 52, URL: "/next.ts", MimeType: "video/mp2t"},
+		}},
+	}}
+	a, _ := newTestAgent(t, testCfg(dir), h, &fakePlayer{})
+	a.poll(context.Background())
+	if a.currentPackage() == nil || a.currentPackage().Entries[0].Media.ID != 19 {
+		t.Fatalf("current must stay v2: %+v", a.currentPackage())
+	}
+	if a.currentPending() == nil || a.currentPending().Entries[0].Media.URL != "/next.ts" {
+		t.Fatalf("pending must be joined v3: %+v", a.currentPending())
+	}
+	source, err := os.ReadFile(filepath.Join(dir, "package.source"))
+	if err != nil || strings.TrimSpace(string(source)) != "v3" {
+		t.Fatalf("package.source %q err %v", source, err)
+	}
+
+	restarted, _ := newTestAgent(t, testCfg(dir), &fakeHub{pkgErr: errors.New("offline")}, &fakePlayer{})
+	if restarted.currentPackage() == nil || restarted.currentPackage().Entries[0].Media.ID != 19 {
+		t.Fatalf("restart lost v2 current: %+v", restarted.currentPackage())
+	}
+	if restarted.currentPending() == nil || restarted.currentPending().Entries[0].Media.ID != 52 {
+		t.Fatalf("restart lost v3 pending: %+v", restarted.currentPending())
+	}
+	if restarted.fetchETag() != `"v3"` {
+		t.Fatalf("restart etag %q", restarted.fetchETag())
+	}
+}
+
+func TestV3PromoteWritesJoinedDiskAndSource(t *testing.T) {
+	dir := t.TempDir()
+	start := time.Date(2026, 9, 2, 2, 0, 5, 0, time.UTC)
+	seedMedia(t, dir, 19, "/clip.ts")
+	pkg := pkgAt(start, 19, []int{7})
+	pkg.HeaderETag = `"v3"`
+	h := &fakeHub{pkg: pkg}
+	a, _ := newTestAgent(t, testCfg(dir), h, &fakePlayer{})
+	a.poll(context.Background())
+	waitCache(t, a)
+	body, err := os.ReadFile(filepath.Join(dir, "package.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(body, []byte(`"media"`)) || !bytes.Contains(body, []byte("/clip.ts")) {
+		t.Fatalf("disk package is not joined: %s", body)
+	}
+	source, err := os.ReadFile(filepath.Join(dir, "package.source"))
+	if err != nil || strings.TrimSpace(string(source)) != "v3" {
+		t.Fatalf("package.source %q err %v", source, err)
+	}
+
+	restarted, _ := newTestAgent(t, testCfg(dir), &fakeHub{pkgErr: errors.New("offline")}, &fakePlayer{})
+	if restarted.currentPackage() == nil || restarted.currentPackage().Entries[0].Media.ID != 19 {
+		t.Fatalf("restart did not load joined v3: %+v", restarted.currentPackage())
+	}
+	if restarted.fetchETag() != `"v3"` {
+		t.Fatalf("restart etag %q", restarted.fetchETag())
+	}
+}
+
+func TestUnjoinedV3DecodeDoesNotPromoteOrPrune(t *testing.T) {
+	dir := t.TempDir()
+	start := time.Date(2026, 9, 2, 2, 0, 5, 0, time.UTC)
+	seedMedia(t, dir, 19, "/clip.ts")
+	writeDiskPackage(t, dir, pkgAt(start, 19, []int{7}))
+	raw := []byte(`{"entries":[{"position":1,"starts_at":"2026-09-02T02:00:00Z","duration_seconds":30,"screen_ids":[7],"media_id":19}]}`)
+	var decoded hub.Package
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if len(decoded.Entries) == 0 || decoded.Entries[0].Media.ID != 0 {
+		t.Fatalf("fixture must decode as non-empty entries with empty media: %+v", decoded)
+	}
+	h := &fakeHub{pkg: decoded}
+	a, _ := newTestAgent(t, testCfg(dir), h, &fakePlayer{})
+	a.poll(context.Background())
+	waitCache(t, a)
+	if a.currentPackage() == nil || a.currentPackage().Entries[0].Media.ID != 19 {
+		t.Fatalf("unjoined body promoted: %+v", a.currentPackage())
+	}
+	if _, err := os.Stat(filepath.Join(dir, "media", "19")); err != nil {
+		t.Fatal("v2 cache file was pruned")
+	}
+}
+
+func TestStoredV3CoveringFindsStartedClip(t *testing.T) {
+	dir := t.TempDir()
+	start := time.Date(2026, 9, 2, 2, 0, 0, 0, time.UTC)
+	seedMedia(t, dir, 19, "/clip.ts")
+	pkg := pkgAt(start, 19, []int{7})
+	pkg.HeaderETag = `"v3"`
+	writeDiskPackage(t, dir, pkg)
+	if err := os.WriteFile(filepath.Join(dir, "package.source"), []byte("v3\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p := &fakePlayer{}
+	a, _ := newTestAgent(t, testCfg(dir), &fakeHub{pkgErr: errors.New("offline")}, p)
+	a.now = func() time.Time { return start.Add(time.Second) }
+	a.tick(context.Background())
+	if p.starts != 1 {
+		t.Fatalf("started clip missing from covering: starts=%d", p.starts)
+	}
+}
+
+func TestV3NotFoundKeepsV2DiskAndLeavesEmptyDiskDark(t *testing.T) {
+	dir := t.TempDir()
+	start := time.Date(2026, 9, 2, 2, 0, 5, 0, time.UTC)
+	seedMedia(t, dir, 19, "/clip.ts")
+	writeDiskPackage(t, dir, pkgAt(start, 19, []int{7}))
+	h := &fakeHub{
+		cfg: hub.Config{
+			StationID: 1,
+			Screens:   []hub.Screen{{ID: 7, ADBSerial: "192.168.1.21:5555"}},
+		},
+		pkgErr: errors.New("hub package: status 404"),
+	}
+	p := &fakePlayer{}
+	a, _ := newTestAgent(t, testCfg(dir), h, p)
+	a.now = func() time.Time { return start.Add(time.Second) }
+	a.poll(context.Background())
+	a.tick(context.Background())
+	if a.currentPackage() == nil || a.currentPackage().Entries[0].Media.ID != 19 {
+		t.Fatalf("404 dropped v2 package: %+v", a.currentPackage())
+	}
+	if p.starts != 1 {
+		t.Fatalf("404 stopped v2 playback: starts=%d", p.starts)
+	}
+
+	empty := t.TempDir()
+	dark, _ := newTestAgent(t, testCfg(empty), &fakeHub{pkgErr: errors.New("hub package: status 404")}, &fakePlayer{})
+	dark.poll(context.Background())
+	if dark.currentPackage() != nil {
+		t.Fatalf("empty disk gained a package: %+v", dark.currentPackage())
+	}
+}
+
+func TestLoadDiskRejectsUnjoinedSnapshotsAndKeepsV2Pending(t *testing.T) {
+	dir := t.TempDir()
+	seedMedia(t, dir, 19, "/clip.ts")
+	unjoined := []byte(`{"header_etag":"\"bad\"","entries":[{"position":1,"starts_at":"2026-09-02T02:00:00Z","duration_seconds":30,"screen_ids":[7],"media_id":19}]}`)
+	if err := os.WriteFile(filepath.Join(dir, "package.json"), unjoined, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "package.pending.json"), unjoined, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rejected, _ := newTestAgent(t, testCfg(dir), &fakeHub{pkgErr: errors.New("offline")}, &fakePlayer{})
+	if rejected.currentPackage() != nil || rejected.currentPending() != nil {
+		t.Fatalf("unjoined disk loaded: current=%+v pending=%+v", rejected.currentPackage(), rejected.currentPending())
+	}
+	rejected.poll(context.Background())
+	if _, err := os.Stat(filepath.Join(dir, "media", "19")); err != nil {
+		t.Fatal("rejected disk pruned the cached clip")
+	}
+
+	kept := t.TempDir()
+	start := time.Date(2026, 9, 2, 2, 0, 5, 0, time.UTC)
+	seedMedia(t, kept, 19, "/clip.ts")
+	writeDiskPackage(t, kept, pkgAt(start, 19, []int{7}))
+	pending := pkgAt(start, 52, []int{7})
+	pending.HeaderETag = `"v2-pending"`
+	raw, err := json.Marshal(pending)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(kept, "package.pending.json"), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(kept, "package.pending.etagheader"), []byte(pending.HeaderETag), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loaded, _ := newTestAgent(t, testCfg(kept), &fakeHub{pkgErr: errors.New("offline")}, &fakePlayer{})
+	if loaded.currentPackage() == nil || loaded.currentPackage().Entries[0].Media.ID != 19 {
+		t.Fatalf("v2 current lost: %+v", loaded.currentPackage())
+	}
+	if loaded.currentPending() == nil || loaded.currentPending().Entries[0].Media.ID != 52 {
+		t.Fatalf("v2 pending lost: %+v", loaded.currentPending())
+	}
+	if loaded.fetchETag() != "" {
+		t.Fatalf("upgrade boot sent %q before first v3 accept", loaded.fetchETag())
+	}
+}
+
+func TestEmptyV3PackagePromotesAndPrunesV2Cache(t *testing.T) {
+	dir := t.TempDir()
+	start := time.Date(2026, 9, 2, 2, 0, 5, 0, time.UTC)
+	seedMedia(t, dir, 19, "/clip.ts")
+	writeDiskPackage(t, dir, pkgAt(start, 19, []int{7}))
+	h := &fakeHub{pkg: hub.Package{HeaderETag: `"empty"`, Entries: []hub.Entry{}}}
+	a, _ := newTestAgent(t, testCfg(dir), h, &fakePlayer{})
+	a.poll(context.Background())
+	waitCache(t, a)
+	if a.currentPackage() == nil || len(a.currentPackage().Entries) != 0 {
+		t.Fatalf("empty v3 package was not promoted: %+v", a.currentPackage())
+	}
+	if _, err := os.Stat(filepath.Join(dir, "media", "19")); !os.IsNotExist(err) {
+		t.Fatal("empty v3 promote kept the previous v2 cache file")
+	}
+	source, err := os.ReadFile(filepath.Join(dir, "package.source"))
+	if err != nil || strings.TrimSpace(string(source)) != "v3" {
+		t.Fatalf("package.source %q err %v", source, err)
 	}
 }
 

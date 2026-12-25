@@ -3,9 +3,12 @@
 Station process for one location. It plays playlists that the Broadcast Hub
 already built. It does not create playlists, orders, or `.ts` files.
 
-The mini-PC downloads the hub package (`GET /api/agent/v2/package`) and screen
-list (`GET /api/agent/v1/config`). Video in that package is already MPEG-TS.
-Proof of play is `POST /api/agent/v1/play_events`.
+The mini-PC downloads the hub package (`GET /api/agent/v3/package`) and screen
+list (`GET /api/agent/v1/config`). The station joins the v3 catalog into the
+runtime media fields used for cache and playback. Until the first successful
+v3 promote, a disk snapshot from `GET /api/agent/v2/package` stays on air.
+Stations that have not updated the binary still fetch v2. Video in either
+package is already MPEG-TS. Proof of play is `POST /api/agent/v1/play_events`.
 
 **Lab (VLC):** serve clips over HTTP and open them in VLC via ADB — see
 [Television](#television) and [Mini-PC](#mini-pc).

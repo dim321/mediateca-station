@@ -21,8 +21,8 @@ const (
 	// commands, command_results, artifact upload).
 	DefaultTimeout = 30 * time.Second
 
-	// PackageTimeout caps one GET /api/agent/v2/package end-to-end. A multi-MB
-	// daily package over a slow cellular VPN (~8 KiB/s) can take minutes even
+	// PackageTimeout caps one GET /api/agent/v3/package end-to-end. A compact
+	// daily package over a slow cellular VPN (~8 KiB/s) can still take minutes
 	// with gzip compression, so FetchPackage uses a separate client instead of
 	// weakening DefaultTimeout on short control-plane calls.
 	PackageTimeout = 10 * time.Minute
@@ -166,6 +166,10 @@ type Media struct {
 	MimeType string `json:"mime_type"`
 }
 
+func (m Media) Complete() bool {
+	return m.ID != 0 && m.URL != "" && m.MimeType != ""
+}
+
 type Entry struct {
 	ForDate              string  `json:"for_date"`
 	BroadcastDayStartsAt string  `json:"broadcast_day_starts_at"`
@@ -189,6 +193,22 @@ type Package struct {
 	Entries     []Entry          `json:"entries"`
 	ScreenMap   map[string][]int `json:"screen_map"`
 	HeaderETag  string           `json:"-"`
+}
+
+type compactEntry struct {
+	Entry
+	// Shadows Entry.Media: v3 joins by media_id and ignores any inline media.
+	IgnoredMedia json.RawMessage `json:"media"`
+	MediaID      int             `json:"media_id"`
+}
+
+type v3Package struct {
+	Version     string         `json:"version"`
+	ETag        string         `json:"etag"`
+	GeneratedAt string         `json:"generated_at"`
+	ValidUntil  string         `json:"valid_until"`
+	Catalog     []Media        `json:"catalog"`
+	Entries     []compactEntry `json:"entries"`
 }
 
 type Client struct {
@@ -260,7 +280,7 @@ func (c *Client) FetchPackage(ctx context.Context, ifNoneMatch string) (Package,
 	reqCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	resp, err := c.doWith(reqCtx, c.packageHTTP(), http.MethodGet, "/api/agent/v2/package", ifNoneMatch, nil)
+	resp, err := c.doWith(reqCtx, c.packageHTTP(), http.MethodGet, "/api/agent/v3/package", ifNoneMatch, nil)
 	if err != nil {
 		return Package{}, false, err
 	}
@@ -278,15 +298,52 @@ func (c *Client) FetchPackage(ctx context.Context, ifNoneMatch string) (Package,
 	body, stopStall, stalled := watchStall(reqCtx, cancel, resp.Body, c.packageStallTimeout())
 	defer stopStall()
 
-	var pkg Package
-	if err := json.NewDecoder(body).Decode(&pkg); err != nil {
+	var raw v3Package
+	if err := json.NewDecoder(body).Decode(&raw); err != nil {
 		if stalled() {
 			return Package{}, false, fmt.Errorf("hub package: body stalled: %w", err)
 		}
 		return Package{}, false, err
 	}
+	pkg, err := joinV3Package(raw)
+	if err != nil {
+		return Package{}, false, err
+	}
 	pkg.HeaderETag = resp.Header.Get("ETag")
 	return pkg, false, nil
+}
+
+func joinV3Package(raw v3Package) (Package, error) {
+	if raw.Catalog == nil {
+		return Package{}, fmt.Errorf("hub package: missing catalog")
+	}
+
+	byID := make(map[int]Media, len(raw.Catalog))
+	for _, row := range raw.Catalog {
+		if !row.Complete() {
+			return Package{}, fmt.Errorf("hub package: catalog row %d missing id, url, or mime_type", row.ID)
+		}
+		byID[row.ID] = row
+	}
+
+	entries := make([]Entry, 0, len(raw.Entries))
+	for _, item := range raw.Entries {
+		media, ok := byID[item.MediaID]
+		if !ok {
+			return Package{}, fmt.Errorf("hub package: media_id %d missing from catalog", item.MediaID)
+		}
+		entry := item.Entry
+		entry.Media = media
+		entries = append(entries, entry)
+	}
+
+	return Package{
+		Version:     raw.Version,
+		ETag:        raw.ETag,
+		GeneratedAt: raw.GeneratedAt,
+		ValidUntil:  raw.ValidUntil,
+		Entries:     entries,
+	}, nil
 }
 
 func (c *Client) PostPlayEvent(ctx context.Context, screenID, mediaID int, startedAt time.Time) (int, string, error) {

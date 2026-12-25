@@ -57,17 +57,19 @@ func TestFetchConfigReadsScreenWiring(t *testing.T) {
 
 func TestFetchPackageStoresHeaderETagAnd304(t *testing.T) {
 	var sawNoneMatch string
+	var sawAuth string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/api/agent/v2/package" {
+		if r.URL.Path != "/api/agent/v3/package" {
 			t.Errorf("path %s", r.URL.Path)
 		}
+		sawAuth = r.Header.Get("Authorization")
 		sawNoneMatch = r.Header.Get("If-None-Match")
 		if sawNoneMatch == `"abc"` {
 			w.WriteHeader(http.StatusNotModified)
 			return
 		}
 		w.Header().Set("ETag", `"abc"`)
-		io.WriteString(w, `{"version":"abc","etag":"abc","generated_at":"2026-09-02T12:00:00Z","valid_until":"2026-09-03T12:00:00Z","entries":[{"position":1,"starts_at":"2026-09-02T02:00:00Z","duration_seconds":10,"screen_ids":[7],"media":{"id":19,"url":"/rails/active_storage/blobs/redirect/x","mime_type":"video/mp2t"}}],"screen_map":{"7":[0]}}`)
+		io.WriteString(w, `{"version":"abc","etag":"abc","generated_at":"2026-09-02T12:00:00Z","valid_until":"2026-09-03T12:00:00Z","catalog":[{"id":19,"url":"/rails/active_storage/blobs/redirect/x","mime_type":"video/mp2t"}],"entries":[{"position":1,"starts_at":"2026-09-02T02:00:00Z","duration_seconds":10,"screen_ids":[7],"media_id":19},{"position":2,"starts_at":"2026-09-02T02:00:10Z","duration_seconds":10,"screen_ids":[7],"media_id":19}]}`)
 	}))
 	defer srv.Close()
 	client := New(srv.URL, "tok")
@@ -75,8 +77,14 @@ func TestFetchPackageStoresHeaderETagAnd304(t *testing.T) {
 	if err != nil || notMod {
 		t.Fatalf("notMod=%v err=%v", notMod, err)
 	}
-	if pkg.HeaderETag != `"abc"` || pkg.Entries[0].Media.ID != 19 || pkg.Entries[0].Media.MimeType != "video/mp2t" {
+	if pkg.HeaderETag != `"abc"` || len(pkg.Entries) != 2 {
 		t.Fatalf("%+v", pkg)
+	}
+	if pkg.Entries[0].Media.ID != 19 || pkg.Entries[1].Media.ID != 19 {
+		t.Fatalf("joined ids %+v", pkg.Entries)
+	}
+	if pkg.Entries[0].Media.URL != pkg.Entries[1].Media.URL || pkg.Entries[0].Media.MimeType != "video/mp2t" {
+		t.Fatalf("joined media %+v", pkg.Entries)
 	}
 	_, notMod, err = client.FetchPackage(context.Background(), pkg.HeaderETag)
 	if err != nil || !notMod {
@@ -85,11 +93,29 @@ func TestFetchPackageStoresHeaderETagAnd304(t *testing.T) {
 	if sawNoneMatch != `"abc"` {
 		t.Fatalf("If-None-Match %q", sawNoneMatch)
 	}
+	if sawAuth != "Bearer tok" {
+		t.Fatalf("Authorization %q", sawAuth)
+	}
+}
+
+func TestFetchPackageUnauthorized(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/agent/v3/package" {
+			t.Errorf("path %s", r.URL.Path)
+		}
+		w.WriteHeader(http.StatusUnauthorized)
+		io.WriteString(w, `{"error":"unauthorized"}`)
+	}))
+	defer srv.Close()
+	_, _, err := New(srv.URL, "tok").FetchPackage(context.Background(), "")
+	if !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("err=%v", err)
+	}
 }
 
 func TestFetchPackageDecodesOptionalTimingFields(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		io.WriteString(w, `{"version":"ms","etag":"ms","entries":[{"position":1,"starts_at":"2026-09-02T02:00:00.040Z","duration_seconds":10,"duration_ms":10040,"offset_ms":40,"screen_ids":[7],"media":{"id":19,"url":"/clip.ts","mime_type":"video/mp2t"},"future_field":true}],"screen_map":{"7":[0]}}`)
+		io.WriteString(w, `{"version":"ms","etag":"ms","catalog":[{"id":19,"url":"/clip.ts","mime_type":"video/mp2t"}],"entries":[{"position":1,"starts_at":"2026-09-02T02:00:00.040Z","duration_seconds":10,"duration_ms":10040,"offset_ms":40,"screen_ids":[7],"media_id":19,"future_field":true}]}`)
 	}))
 	defer srv.Close()
 	pkg, _, err := New(srv.URL, "tok").FetchPackage(context.Background(), "")
@@ -100,11 +126,14 @@ func TestFetchPackageDecodesOptionalTimingFields(t *testing.T) {
 	if got.DurationSeconds != 10 || got.DurationMs == nil || *got.DurationMs != 10040 || got.OffsetMs == nil || *got.OffsetMs != 40 {
 		t.Fatalf("%+v", got)
 	}
+	if got.Media.URL != "/clip.ts" || got.Media.MimeType != "video/mp2t" {
+		t.Fatalf("joined %+v", got.Media)
+	}
 }
 
 func TestFetchPackageIntegerTimingStillDecodes(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		io.WriteString(w, `{"version":"int","etag":"int","entries":[{"position":1,"starts_at":"2026-09-02T02:00:00Z","duration_seconds":10,"screen_ids":[7],"media":{"id":19,"url":"/clip.ts","mime_type":"video/mp2t"}}]}`)
+		io.WriteString(w, `{"version":"int","etag":"int","catalog":[{"id":19,"url":"/clip.ts","mime_type":"video/mp2t"}],"entries":[{"position":1,"starts_at":"2026-09-02T02:00:00Z","duration_seconds":10,"screen_ids":[7],"media_id":19}]}`)
 	}))
 	defer srv.Close()
 	pkg, _, err := New(srv.URL, "tok").FetchPackage(context.Background(), "")
@@ -114,6 +143,53 @@ func TestFetchPackageIntegerTimingStillDecodes(t *testing.T) {
 	got := pkg.Entries[0]
 	if got.DurationSeconds != 10 || got.DurationMs != nil || got.OffsetMs != nil {
 		t.Fatalf("%+v", got)
+	}
+}
+
+func TestFetchPackageRejectsMissingCatalogMedia(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, `{"version":"hole","etag":"hole","catalog":[{"id":19,"url":"/clip.ts","mime_type":"video/mp2t"}],"entries":[{"position":1,"starts_at":"2026-09-02T02:00:00Z","duration_seconds":10,"screen_ids":[7],"media_id":20}]}`)
+	}))
+	defer srv.Close()
+	_, _, err := New(srv.URL, "tok").FetchPackage(context.Background(), "")
+	if err == nil {
+		t.Fatal("expected catalog hole error")
+	}
+}
+
+func TestFetchPackageRejectsEmptyCatalogURL(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, `{"version":"empty","etag":"empty","catalog":[{"id":19,"url":"","mime_type":"video/mp2t"}],"entries":[{"position":1,"starts_at":"2026-09-02T02:00:00Z","duration_seconds":10,"screen_ids":[7],"media_id":19}]}`)
+	}))
+	defer srv.Close()
+	_, _, err := New(srv.URL, "tok").FetchPackage(context.Background(), "")
+	if err == nil {
+		t.Fatal("expected empty catalog url error")
+	}
+}
+
+func TestFetchPackageRejectsMissingCatalogArray(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, `{"version":"v2","etag":"v2","entries":[{"position":1,"starts_at":"2026-09-02T02:00:00Z","duration_seconds":10,"screen_ids":[7],"media":{"id":19,"url":"/clip.ts","mime_type":"video/mp2t"}}],"screen_map":{"7":[0]}}`)
+	}))
+	defer srv.Close()
+	_, _, err := New(srv.URL, "tok").FetchPackage(context.Background(), "")
+	if err == nil {
+		t.Fatal("expected missing catalog array error")
+	}
+}
+
+func TestFetchPackageAcceptsEmptyCatalogAndEntries(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, `{"version":"empty-day","etag":"empty-day","catalog":[],"entries":[]}`)
+	}))
+	defer srv.Close()
+	pkg, notMod, err := New(srv.URL, "tok").FetchPackage(context.Background(), "")
+	if err != nil || notMod {
+		t.Fatalf("notMod=%v err=%v", notMod, err)
+	}
+	if len(pkg.Entries) != 0 {
+		t.Fatalf("%+v", pkg)
 	}
 }
 
@@ -479,10 +555,10 @@ func TestNewClientTimeoutsAndTransport(t *testing.T) {
 }
 
 func TestFetchPackageAllowsSlowButProgressingBody(t *testing.T) {
-	const payload = `{"version":"v1","etag":"e1","entries":[{"position":1,"duration_seconds":10,"screen_ids":[7],"media":{"id":105,"url":"/clip.ts","mime_type":"video/mp2t"}}]}`
+	const payload = `{"version":"v1","etag":"e1","catalog":[{"id":105,"url":"/clip.ts","mime_type":"video/mp2t"}],"entries":[{"position":1,"duration_seconds":10,"screen_ids":[7],"media_id":105}]}`
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/api/agent/v2/package":
+		case "/api/agent/v3/package":
 			w.Header().Set("ETag", `"e1"`)
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusOK)
@@ -535,7 +611,7 @@ func TestFetchPackageAllowsSlowButProgressingBody(t *testing.T) {
 
 func TestFetchPackageGzipAutomaticDecompression(t *testing.T) {
 	var sawAcceptEncoding string
-	const payload = `{"version":"v-gz","etag":"gz1","entries":[{"position":1,"duration_seconds":15,"screen_ids":[7],"media":{"id":108,"url":"/gz.ts","mime_type":"video/mp2t"}}]}`
+	const payload = `{"version":"v-gz","etag":"gz1","catalog":[{"id":108,"url":"/gz.ts","mime_type":"video/mp2t"}],"entries":[{"position":1,"duration_seconds":15,"screen_ids":[7],"media_id":108}]}`
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		sawAcceptEncoding = r.Header.Get("Accept-Encoding")
 		w.Header().Set("Content-Encoding", "gzip")
