@@ -494,10 +494,52 @@ func TestUnknownHoursStayQuietWhenPackageOnDisk(t *testing.T) {
 
 	h := &fakeHub{post: 201}
 	cfg := testCfg(dir)
-	cfg.PollInterval = 20 * time.Millisecond
 	a, _ := newTestAgent(t, cfg, h, &fakePlayer{})
 	a.now = func() time.Time { return now }
-	a.telemetryInterval = 20 * time.Millisecond
+	a.commandPollDelayFn = func() time.Duration { return 20 * time.Millisecond }
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- a.loop(ctx) }()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for h.commandFetches() < 3 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	<-done
+
+	if h.commandFetches() < 3 {
+		t.Fatalf("FetchCommands=%d want >= 3 timer ticks", h.commandFetches())
+	}
+	if h.configFetches() != 0 || h.packageFetches() != 0 {
+		t.Fatalf("config=%d package=%d want quiet unknown hours", h.configFetches(), h.packageFetches())
+	}
+	if h.telemetryPosts() != 0 {
+		t.Fatalf("PostTelemetry=%d want 0", h.telemetryPosts())
+	}
+}
+
+func TestUnknownHoursTimerDoesNotDownloadMissingClip(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		_, _ = w.Write([]byte("ts-unknown"))
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+	seedReady(t, dir, 19, "/clip.ts")
+	writeDiskPackage(t, dir, pkgAt(now, 19, []int{7}))
+
+	h := &fakeHub{post: 201}
+	cfg := testCfg(dir)
+	cfg.HubBaseURL = srv.URL
+	a, _ := newTestAgent(t, cfg, h, &fakePlayer{})
+	a.now = func() time.Time { return now }
+	a.commandPollDelayFn = func() time.Duration { return 20 * time.Millisecond }
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -508,12 +550,30 @@ func TestUnknownHoursStayQuietWhenPackageOnDisk(t *testing.T) {
 	for h.commandFetches() == 0 && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)
 	}
-	time.Sleep(150 * time.Millisecond)
+	waitCache(t, a)
+	if err := os.Remove(filepath.Join(dir, "media", "19")); err != nil {
+		cancel()
+		<-done
+		t.Fatal(err)
+	}
+
+	afterStart := h.commandFetches()
+	deadline = time.Now().Add(2 * time.Second)
+	for h.commandFetches() < afterStart+3 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	waitCache(t, a)
 	cancel()
 	<-done
 
-	if h.commandFetches() < 1 {
-		t.Fatalf("FetchCommands=%d want >= 1", h.commandFetches())
+	if h.commandFetches() < afterStart+3 {
+		t.Fatalf("FetchCommands=%d want timer ticks after missing clip", h.commandFetches())
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("unknown hours timer started downloads hits=%d", hits.Load())
+	}
+	if a.cache.Ready(19, "/clip.ts") {
+		t.Fatal("unknown hours timer restored missing media")
 	}
 	if h.configFetches() != 0 || h.packageFetches() != 0 {
 		t.Fatalf("config=%d package=%d want quiet unknown hours", h.configFetches(), h.packageFetches())
@@ -521,9 +581,81 @@ func TestUnknownHoursStayQuietWhenPackageOnDisk(t *testing.T) {
 	if h.telemetryPosts() != 0 {
 		t.Fatalf("PostTelemetry=%d want 0", h.telemetryPosts())
 	}
+	_, media := h.playPosts()
+	if len(media) != 0 {
+		t.Fatalf("PostPlayEvent=%v want 0", media)
+	}
 }
 
-func TestMaybeNightCacheDownloadsMissingMedia(t *testing.T) {
+func TestGapTimerDoesNotRetryMissingClip(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		_, _ = w.Write([]byte("ts-gap"))
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 28, 13, 30, 0, 0, time.UTC)
+	seedReady(t, dir, 19, "/clip.ts")
+	pkg := pkgAt(now.Add(-4*time.Hour), 19, []int{7})
+	writeDiskPackage(t, dir, pkg)
+	writeDiskConfig(t, dir, gapHoursConfig())
+
+	h := &fakeHub{cfg: gapHoursConfig(), pkg: pkg, post: 201}
+	cfg := testCfg(dir)
+	cfg.HubBaseURL = srv.URL
+	a, _ := newTestAgent(t, cfg, h, &fakePlayer{})
+	a.now = func() time.Time { return now }
+	a.commandPollDelayFn = func() time.Duration { return 20 * time.Millisecond }
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- a.loop(ctx) }()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for h.commandFetches() == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	waitCache(t, a)
+	if err := os.Remove(filepath.Join(dir, "media", "19")); err != nil {
+		cancel()
+		<-done
+		t.Fatal(err)
+	}
+
+	afterStart := h.commandFetches()
+	deadline = time.Now().Add(2 * time.Second)
+	for h.commandFetches() < afterStart+3 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	waitCache(t, a)
+	cancel()
+	<-done
+
+	if h.commandFetches() < afterStart+3 {
+		t.Fatalf("FetchCommands=%d want timer ticks during gap", h.commandFetches())
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("gap timer started a new retry hits=%d", hits.Load())
+	}
+	if a.cache.Ready(19, "/clip.ts") {
+		t.Fatal("gap timer restored missing media")
+	}
+	if h.configFetches() != 0 || h.packageFetches() != 0 {
+		t.Fatalf("config=%d package=%d want quiet gap poll", h.configFetches(), h.packageFetches())
+	}
+	if h.telemetryPosts() != 0 {
+		t.Fatalf("PostTelemetry=%d want 0", h.telemetryPosts())
+	}
+	_, media := h.playPosts()
+	if len(media) != 0 {
+		t.Fatalf("PostPlayEvent=%v want 0", media)
+	}
+}
+
+func TestMaybeRetryMissingCacheDownloadsAtNight(t *testing.T) {
 	var hits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/clip.ts" {
@@ -547,7 +679,7 @@ func TestMaybeNightCacheDownloadsMissingMedia(t *testing.T) {
 	a, _ := newTestAgent(t, cfg, &fakeHub{cfg: nightCfg, pkg: pkg}, &fakePlayer{})
 	a.now = func() time.Time { return now }
 
-	a.maybeNightCache(context.Background())
+	a.maybeRetryMissingCache(context.Background())
 	waitCache(t, a)
 	if hits.Load() < 1 {
 		t.Fatal("night poll must kick cache for missing media")
@@ -557,29 +689,29 @@ func TestMaybeNightCacheDownloadsMissingMedia(t *testing.T) {
 	}
 }
 
-func TestMaybeNightCacheSkipsDuringOpenHours(t *testing.T) {
+func TestMaybeRetryMissingCacheSkipsGap(t *testing.T) {
 	var hits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hits.Add(1)
-		_, _ = w.Write([]byte("ts-day"))
+		_, _ = w.Write([]byte("ts-gap-unit"))
 	}))
 	defer srv.Close()
 
 	dir := t.TempDir()
-	now := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
-	pkg := pkgAt(now, 19, []int{7})
+	now := time.Date(2026, 12, 28, 13, 30, 0, 0, time.UTC)
+	pkg := pkgAt(now.Add(-4*time.Hour), 19, []int{7})
 	writeDiskPackage(t, dir, pkg)
-	writeDiskConfig(t, dir, openHoursConfig())
+	writeDiskConfig(t, dir, gapHoursConfig())
 
 	cfg := testCfg(dir)
 	cfg.HubBaseURL = srv.URL
-	a, _ := newTestAgent(t, cfg, &fakeHub{cfg: openHoursConfig(), pkg: pkg}, &fakePlayer{})
+	a, _ := newTestAgent(t, cfg, &fakeHub{cfg: gapHoursConfig(), pkg: pkg}, &fakePlayer{})
 	a.now = func() time.Time { return now }
 
-	a.maybeNightCache(context.Background())
+	a.maybeRetryMissingCache(context.Background())
 	waitCache(t, a)
 	if hits.Load() != 0 {
-		t.Fatalf("open hours maybeNightCache downloaded hits=%d", hits.Load())
+		t.Fatalf("gap maybeRetryMissingCache downloaded hits=%d", hits.Load())
 	}
 }
 
@@ -648,6 +780,17 @@ func openHoursConfig() hub.Config {
 		TimeZone:  "UTC",
 		OperatingHours: map[string][]hub.HoursWindow{
 			"mon": {{Start: "09:00", End: "18:00"}},
+		},
+		Screens: []hub.Screen{{ID: 7, ADBSerial: "192.168.1.21:5555"}},
+	}
+}
+
+func gapHoursConfig() hub.Config {
+	return hub.Config{
+		StationID: 1,
+		TimeZone:  "UTC",
+		OperatingHours: map[string][]hub.HoursWindow{
+			"mon": {{Start: "09:00", End: "13:00"}, {Start: "14:00", End: "18:00"}},
 		},
 		Screens: []hub.Screen{{ID: 7, ADBSerial: "192.168.1.21:5555"}},
 	}

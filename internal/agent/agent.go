@@ -463,7 +463,6 @@ func (a *Agent) pollLoop(ctx context.Context) {
 			// later success can clear the pause the way the old poll did.
 			a.pollCommands(ctx)
 			a.maybeRetryMissingCache(ctx)
-			a.maybeNightCache(ctx)
 			a.notifyPoll()
 		}
 	}
@@ -511,6 +510,16 @@ func (a *Agent) syncPackage(ctx context.Context) {
 }
 
 func (a *Agent) maybeRetryMissingCache(ctx context.Context) {
+	cfg := a.currentHubConfig()
+	if cfg == nil {
+		return
+	}
+	now := a.now()
+	open := hours.OpenAt(cfg.TimeZone, cfg.OperatingHours, now)
+	night := hours.NightStarted(cfg.TimeZone, cfg.OperatingHours, now)
+	if !open && !night {
+		return
+	}
 	if a.packageHasMissingMedia() {
 		a.kickCache(ctx)
 	}
@@ -531,16 +540,6 @@ func (a *Agent) packageHasMissingMedia() bool {
 		}
 	}
 	return false
-}
-
-func (a *Agent) maybeNightCache(ctx context.Context) {
-	cfg := a.currentHubConfig()
-	if cfg == nil {
-		return
-	}
-	if hours.NightStarted(cfg.TimeZone, cfg.OperatingHours, a.now()) {
-		a.kickCache(ctx)
-	}
 }
 
 func (a *Agent) notifyPoll() {
