@@ -628,15 +628,17 @@ func (a *Agent) setReportPaused(paused bool) {
 }
 
 func (a *Agent) poll(ctx context.Context) {
-	_, _ = a.syncHubPackage(ctx)
+	_, _ = a.syncHubPackage(ctx, false)
 }
 
 // syncHubPackage fetches config then package. packageOK is true when the
 // package was accepted or the hub returned 304 after a v3 package was
 // already accepted. configStored is true only when FetchConfig and
 // storeConfig both succeeded. Cold start and poll keep treating a config
-// fetch error as non-fatal; sync_package still requires configStored.
-func (a *Agent) syncHubPackage(ctx context.Context) (configStored bool, packageOK bool) {
+// fetch error as non-fatal. When requireConfig is set (sync_package), a
+// config fetch or store failure skips package accept so the previous
+// package stays.
+func (a *Agent) syncHubPackage(ctx context.Context, requireConfig bool) (configStored bool, packageOK bool) {
 	cfg, err := a.hub.FetchConfig(ctx)
 	if errors.Is(err, hub.ErrUnauthorized) {
 		a.pauseToken()
@@ -645,8 +647,18 @@ func (a *Agent) syncHubPackage(ctx context.Context) (configStored bool, packageO
 	var cfgOK *hub.Config
 	if err != nil {
 		a.log.Error("hub config", "err", err.Error())
+		if requireConfig {
+			return false, false
+		}
 	} else {
 		cfgOK = &cfg
+	}
+	if requireConfig && cfgOK != nil {
+		if storeErr := a.storeConfig(*cfgOK); storeErr != nil {
+			a.log.Error("store config", "err", storeErr.Error())
+			return false, false
+		}
+		configStored = true
 	}
 	pkg, notMod, err := a.hub.FetchPackage(ctx, a.fetchETag())
 	if errors.Is(err, hub.ErrUnauthorized) {
@@ -655,7 +667,7 @@ func (a *Agent) syncHubPackage(ctx context.Context) (configStored bool, packageO
 	}
 	if err != nil {
 		a.log.Error("hub package", "err", err.Error())
-		if cfgOK != nil {
+		if cfgOK != nil && !configStored {
 			if storeErr := a.storeConfig(*cfgOK); storeErr == nil {
 				configStored = true
 			} else {
@@ -670,12 +682,18 @@ func (a *Agent) syncHubPackage(ctx context.Context) (configStored bool, packageO
 		}
 		return configStored, false
 	}
-	if cfgOK != nil {
+	if cfgOK != nil && !configStored {
 		if storeErr := a.storeConfig(*cfgOK); storeErr == nil {
 			configStored = true
 		} else {
 			a.log.Error("store config", "err", storeErr.Error())
+			if requireConfig {
+				return false, false
+			}
 		}
+	}
+	if requireConfig && !configStored {
+		return false, false
 	}
 	if notMod {
 		if !a.hasV3Source() {
@@ -1114,7 +1132,7 @@ func (a *Agent) runReportTelemetry(ctx context.Context, cmd hub.Command) hub.Com
 }
 
 func (a *Agent) runSyncPackage(ctx context.Context, cmd hub.Command) hub.CommandResult {
-	configStored, packageOK := a.syncHubPackage(ctx)
+	configStored, packageOK := a.syncHubPackage(ctx, true)
 	if configStored && packageOK {
 		a.notifyPoll()
 		return stationCommandOK(cmd.ID, a.now())

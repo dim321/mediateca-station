@@ -900,6 +900,49 @@ func TestSyncPackageCommandFailedFetchKeepsPreviousPackage(t *testing.T) {
 	}
 }
 
+func TestSyncPackageCommandFailedConfigKeepsPreviousPackage(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+	prev := pkgAt(now, 19, []int{7})
+	seedReady(t, dir, 19, "/clip.ts")
+	writeDiskPackage(t, dir, prev)
+	writeDiskConfig(t, dir, openHoursConfig())
+
+	next := pkgAt(now, 19, []int{7})
+	next.HeaderETag = `"v2"`
+	h := &fakeHub{
+		cfgErr: errors.New("hub config timeout"),
+		pkg:    next,
+		commands: []hub.Command{{
+			ID: "cmd_sync_cfg_fail", Type: "sync_package", ScreenAbsent: true, IssuedAt: "2026-12-28T10:00:00Z",
+		}},
+	}
+	a, _ := newTestAgent(t, testCfg(dir), h, &fakePlayer{})
+
+	a.pollCommands(context.Background())
+	posted := waitCommandResults(t, h, 1)
+
+	if h.configFetches() < 1 {
+		t.Fatalf("FetchConfig=%d want failed fetch attempt", h.configFetches())
+	}
+	if len(posted) != 1 || posted[0].CommandID != "cmd_sync_cfg_fail" || posted[0].OK {
+		t.Fatalf("results %+v", posted)
+	}
+	if posted[0].Error == nil || *posted[0].Error == "" {
+		t.Fatalf("failed sync_package missing error: %+v", posted[0])
+	}
+	if posted[0].FinishedAt.IsZero() {
+		t.Fatal("FinishedAt not set")
+	}
+	got := a.currentPackage()
+	if got == nil || got.HeaderETag != prev.HeaderETag || len(got.Entries) != 1 || got.Entries[0].Media.ID != 19 {
+		t.Fatalf("previous package replaced: %+v pending=%+v", got, a.currentPending())
+	}
+	if pending := a.currentPending(); pending != nil {
+		t.Fatalf("previous package replaced by pending: %+v", pending)
+	}
+}
+
 func TestFlushPlayEventsDrainsQueue(t *testing.T) {
 	dir := t.TempDir()
 	h := &fakeHub{
