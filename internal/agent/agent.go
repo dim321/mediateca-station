@@ -362,6 +362,14 @@ func (a *Agent) loop(ctx context.Context) error {
 		a.pollLoop(ctx)
 	}()
 
+	// Voxel Ensure stays local on the previous telemetry-scale interval.
+	// Health of the broadcaster must not wait for a hub command or POST.
+	a.pollWG.Add(1)
+	go func() {
+		defer a.pollWG.Done()
+		a.ensureLoop(ctx)
+	}()
+
 	// drainLoop stays as a local waiter. Play events stay on disk until
 	// flush_play_events; notifyDrain must not POST on its own.
 	a.drainWG.Add(1)
@@ -458,6 +466,36 @@ func (a *Agent) pollLoop(ctx context.Context) {
 			a.maybeNightCache(ctx)
 		}
 	}
+}
+
+func (a *Agent) ensureLoop(ctx context.Context) {
+	interval := a.effectiveTelemetryInterval()
+	tick := time.NewTicker(interval)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+			if next := a.effectiveTelemetryInterval(); next != interval {
+				tick.Stop()
+				interval = next
+				tick = time.NewTicker(interval)
+			}
+			a.ensureBroadcasts(ctx)
+		}
+	}
+}
+
+func (a *Agent) effectiveTelemetryInterval() time.Duration {
+	a.stateMu.RLock()
+	interval := a.telemetryInterval
+	a.stateMu.RUnlock()
+	if interval > 0 {
+		return interval
+	}
+	_, _, d := health.TVMonitorSettings(nil)
+	return d
 }
 
 func (a *Agent) coldStartIfNeeded(ctx context.Context) {

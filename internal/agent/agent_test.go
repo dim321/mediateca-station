@@ -24,6 +24,7 @@ import (
 	"mediateca-station/internal/report"
 	"mediateca-station/internal/schedule"
 	"mediateca-station/internal/tv"
+	"mediateca-station/internal/voxel"
 )
 
 type fakeHub struct {
@@ -40,6 +41,7 @@ type fakeHub struct {
 	post          int
 	cfgHold       <-chan struct{}
 	pkgHold       <-chan struct{}
+	cmdHold       <-chan struct{}
 	postHold      func()
 
 	commands       []hub.Command
@@ -53,6 +55,7 @@ type fakeHub struct {
 	cfgFetches     int
 	pkgFetches     int
 	cmdFetches     int
+	cmdStarted     int
 }
 
 func (f *fakeHub) FetchConfig(context.Context) (hub.Config, error) {
@@ -96,6 +99,12 @@ func (f *fakeHub) commandFetches() int {
 	return f.cmdFetches
 }
 
+func (f *fakeHub) commandStarts() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.cmdStarted
+}
+
 func (f *fakeHub) PostPlayEvent(_ context.Context, _, mediaID int, _ time.Time) (int, string, error) {
 	if f.postHold != nil {
 		f.postHold()
@@ -133,6 +142,13 @@ func (f *fakeHub) telemetryPosts() int {
 }
 
 func (f *fakeHub) FetchCommands(context.Context, string) (hub.CommandsResponse, error) {
+	f.mu.Lock()
+	f.cmdStarted++
+	hold := f.cmdHold
+	f.mu.Unlock()
+	if hold != nil {
+		<-hold
+	}
 	f.mu.Lock()
 	f.cmdFetches++
 	err := f.fetchCmdErr
@@ -1015,10 +1031,10 @@ func TestLoopPackageErrorDrainDoesNotBlockCovering(t *testing.T) {
 	writeDiskPackage(t, dir, pkg)
 	hold := make(chan struct{})
 	h := &fakeHub{
-		cfg:      hub.Config{Screens: []hub.Screen{{ID: 7, ADBSerial: "192.168.1.21:5555"}}},
-		pkgErr:   errors.New("timeout"),
-		post:     201,
-		postHold: func() { <-hold },
+		cfg:     hub.Config{Screens: []hub.Screen{{ID: 7, ADBSerial: "192.168.1.21:5555"}}},
+		pkg:     pkg,
+		post:    201,
+		cmdHold: hold,
 	}
 	p := &fakePlayer{}
 	cfg := testCfg(dir)
@@ -1035,10 +1051,12 @@ func TestLoopPackageErrorDrainDoesNotBlockCovering(t *testing.T) {
 	go func() { done <- a.loop(ctx) }()
 
 	deadline := time.Now().Add(1500 * time.Millisecond)
-	for p.startCount() == 0 && time.Now().Before(deadline) {
+	for (p.startCount() == 0 || h.commandStarts() == 0) && time.Now().Before(deadline) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	started := p.startCount()
+	held := h.commandStarts()
+	completed := h.commandFetches()
 	close(hold)
 	time.Sleep(200 * time.Millisecond)
 	_, media := h.playPosts()
@@ -1048,8 +1066,14 @@ func TestLoopPackageErrorDrainDoesNotBlockCovering(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if held == 0 {
+		t.Fatalf("command poll did not start while covering from disk package log=%s", buf.String())
+	}
+	if completed != 0 {
+		t.Fatalf("command poll completed while held fetches=%d", completed)
+	}
 	if started != 1 {
-		t.Fatalf("starts=%d want 1 while covering from disk package log=%s", started, buf.String())
+		t.Fatalf("starts=%d want 1 while command poll is held log=%s", started, buf.String())
 	}
 	if len(media) != 0 {
 		t.Fatalf("queued event posted automatically: posts=%v", media)
@@ -2162,7 +2186,7 @@ func TestLoopPackageFetchPastLateThresholdStartsCovering(t *testing.T) {
 	h := &fakeHub{
 		cfg:     hub.Config{Screens: []hub.Screen{{ID: 7, ADBSerial: "192.168.1.21:5555"}}},
 		pkg:     pkg,
-		pkgHold: hold,
+		cmdHold: hold,
 	}
 	p := &fakePlayer{}
 	cfg := testCfg(dir)
@@ -2175,15 +2199,26 @@ func TestLoopPackageFetchPastLateThresholdStartsCovering(t *testing.T) {
 	go func() { done <- a.loop(ctx) }()
 
 	deadline := time.Now().Add(1500 * time.Millisecond)
-	for p.startCount() == 0 && time.Now().Before(deadline) {
+	for (p.startCount() == 0 || h.commandStarts() == 0) && time.Now().Before(deadline) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	started := p.startCount()
+	held := h.commandStarts()
+	completed := h.commandFetches()
 	close(hold)
 	cancel()
 	<-done
+	if held == 0 {
+		t.Fatalf("command poll did not start log=%s", buf.String())
+	}
+	if completed != 0 {
+		t.Fatalf("command poll completed while held fetches=%d", completed)
+	}
 	if started != 1 {
-		t.Fatalf("starts=%d want 1 while package fetch is held log=%s", started, buf.String())
+		t.Fatalf("starts=%d want 1 while command poll is held log=%s", started, buf.String())
+	}
+	if h.configFetches() != 0 || h.packageFetches() != 0 {
+		t.Fatalf("config=%d package=%d want quiet disk playback", h.configFetches(), h.packageFetches())
 	}
 }
 
@@ -2198,7 +2233,7 @@ func TestLoopConfigFetchPastLateThresholdStartsCovering(t *testing.T) {
 		cfg:     hub.Config{Screens: []hub.Screen{{ID: 7, ADBSerial: "192.168.1.21:5555"}}},
 		pkg:     pkg,
 		notMod:  true,
-		cfgHold: hold,
+		cmdHold: hold,
 	}
 	p := &fakePlayer{}
 	cfg := testCfg(dir)
@@ -2211,15 +2246,145 @@ func TestLoopConfigFetchPastLateThresholdStartsCovering(t *testing.T) {
 	go func() { done <- a.loop(ctx) }()
 
 	deadline := time.Now().Add(1500 * time.Millisecond)
-	for p.startCount() == 0 && time.Now().Before(deadline) {
+	for (p.startCount() == 0 || h.commandStarts() == 0) && time.Now().Before(deadline) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	started := p.startCount()
+	held := h.commandStarts()
+	completed := h.commandFetches()
 	close(hold)
 	cancel()
 	<-done
+	if held == 0 {
+		t.Fatalf("command poll did not start log=%s", buf.String())
+	}
+	if completed != 0 {
+		t.Fatalf("command poll completed while held fetches=%d", completed)
+	}
 	if started != 1 {
-		t.Fatalf("starts=%d want 1 while config fetch is held log=%s", started, buf.String())
+		t.Fatalf("starts=%d want 1 while command poll is held log=%s", started, buf.String())
+	}
+	if h.configFetches() != 0 || h.packageFetches() != 0 {
+		t.Fatalf("config=%d package=%d want quiet disk playback", h.configFetches(), h.packageFetches())
+	}
+}
+
+type fakeVoxelProc struct {
+	mu    sync.Mutex
+	alive bool
+}
+
+func (p *fakeVoxelProc) Pid() int { return 42 }
+func (p *fakeVoxelProc) Wait() error {
+	return nil
+}
+func (p *fakeVoxelProc) Kill() error {
+	p.mu.Lock()
+	p.alive = false
+	p.mu.Unlock()
+	return nil
+}
+func (p *fakeVoxelProc) Running() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.alive
+}
+func (p *fakeVoxelProc) die() {
+	p.mu.Lock()
+	p.alive = false
+	p.mu.Unlock()
+}
+
+type fakeVoxelRunner struct {
+	mu     sync.Mutex
+	starts int
+	last   *fakeVoxelProc
+}
+
+func (r *fakeVoxelRunner) Start(context.Context, ...string) (voxel.Process, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.starts++
+	p := &fakeVoxelProc{alive: true}
+	r.last = p
+	return p, nil
+}
+
+func (r *fakeVoxelRunner) startCount() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.starts
+}
+
+func (r *fakeVoxelRunner) lastProc() *fakeVoxelProc {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.last
+}
+
+func TestLoopEnsuresDeadBroadcastWithoutHub(t *testing.T) {
+	dir := t.TempDir()
+	seedReady(t, dir, 19, "/clip.ts")
+	start := time.Now().UTC().Truncate(time.Second)
+	pkg := pkgAt(start, 19, []int{7})
+	writeDiskPackage(t, dir, pkg)
+
+	h := &fakeHub{
+		cfg:  hub.Config{Screens: []hub.Screen{{ID: 7, ADBSerial: "192.168.1.21:5555", StreamPort: 8091}}},
+		pkg:  pkg,
+		post: 201,
+	}
+	cfg := voxelTestCfg(dir)
+	cfg.PollInterval = time.Hour
+	a, buf := newTestAgent(t, cfg, h, &fakePlayer{})
+	if a.voxel == nil {
+		t.Fatal("voxel manager missing")
+	}
+	runner := &fakeVoxelRunner{}
+	a.voxel.Runner = runner
+	a.telemetryInterval = 20 * time.Millisecond
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- a.loop(ctx) }()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for runner.startCount() == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if runner.startCount() == 0 {
+		cancel()
+		<-done
+		t.Fatalf("loop did not ensure broadcaster log=%s", buf.String())
+	}
+	proc := runner.lastProc()
+	if proc == nil {
+		cancel()
+		<-done
+		t.Fatal("ensured process missing")
+	}
+	proc.die()
+
+	deadline = time.Now().Add(2 * time.Second)
+	for runner.startCount() < 2 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	starts := runner.startCount()
+	tele := h.telemetryPosts()
+	cfgFetches := h.configFetches()
+	pkgFetches := h.packageFetches()
+	cancel()
+	<-done
+
+	if starts < 2 {
+		t.Fatalf("broadcast starts=%d want restart after death log=%s", starts, buf.String())
+	}
+	if tele != 0 {
+		t.Fatalf("PostTelemetry=%d want 0 during local ensure", tele)
+	}
+	if cfgFetches != 0 || pkgFetches != 0 {
+		t.Fatalf("config=%d package=%d want no hub sync during local ensure", cfgFetches, pkgFetches)
 	}
 }
 
