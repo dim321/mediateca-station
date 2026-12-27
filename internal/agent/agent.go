@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"os"
@@ -24,6 +25,7 @@ import (
 	"mediateca-station/internal/config"
 	"mediateca-station/internal/fsutil"
 	"mediateca-station/internal/health"
+	"mediateca-station/internal/hours"
 	"mediateca-station/internal/httpmedia"
 	"mediateca-station/internal/hub"
 	"mediateca-station/internal/leases"
@@ -61,34 +63,35 @@ type Air interface {
 }
 
 type Agent struct {
-	cfg               config.File
-	hub               Hub
-	player            Player
-	air               Air
-	voxel             *voxel.Manager
-	cache             *cache.Cache
-	queue             *report.Queue
-	log               *slog.Logger
-	now               func() time.Time
-	http              *http.Server
-	hubCfg            *hub.Config
-	hubRaw            []byte
-	pkg               *hub.Package
-	etag              string
-	v3Accepted        bool
-	pending           *hub.Package
-	pendingETag       string
-	onScreen          map[int]schedule.Key
-	onScreenMu        sync.RWMutex
-	lastStart         map[int]time.Time
-	lastStartMu       sync.RWMutex
-	logged            map[string]struct{}
-	reportPaused      bool
-	telemetryInterval time.Duration
-	healthWatcher     *health.Watcher
-	cmdExec           commandRunner
-	leaseFile         leases.File
-	startedAt         time.Time
+	cfg                config.File
+	hub                Hub
+	player             Player
+	air                Air
+	voxel              *voxel.Manager
+	cache              *cache.Cache
+	queue              *report.Queue
+	log                *slog.Logger
+	now                func() time.Time
+	commandPollDelayFn func() time.Duration
+	http               *http.Server
+	hubCfg             *hub.Config
+	hubRaw             []byte
+	pkg                *hub.Package
+	etag               string
+	v3Accepted         bool
+	pending            *hub.Package
+	pendingETag        string
+	onScreen           map[int]schedule.Key
+	onScreenMu         sync.RWMutex
+	lastStart          map[int]time.Time
+	lastStartMu        sync.RWMutex
+	logged             map[string]struct{}
+	reportPaused       bool
+	telemetryInterval  time.Duration
+	healthWatcher      *health.Watcher
+	cmdExec            commandRunner
+	leaseFile          leases.File
+	startedAt          time.Time
 	// ensureDiscoveredTV installs Voxel APK on a TV found by fetch_screens (ip without :port).
 	// Nil uses adb against ip:5555. Failures are logged; they do not fail discovery.
 	ensureDiscoveredTV func(ctx context.Context, ip, apk string) error
@@ -126,7 +129,13 @@ type Agent struct {
 	pollWG       sync.WaitGroup
 	drainWG      sync.WaitGroup
 	drainMu      sync.Mutex
+	syncMu       sync.Mutex
+	hubRawMu     sync.Mutex
+	cmdRunMu     sync.Mutex
+	runningCmds  map[string]struct{}
 
+	cacheCtx      context.Context
+	cacheCancel   context.CancelFunc
 	workerCtx     context.Context
 	workerCancel  context.CancelFunc
 	screenMu      sync.Mutex
@@ -198,6 +207,7 @@ func newAgent(cfg config.File, h Hub, p Player, log *slog.Logger) (*Agent, error
 		return nil, err
 	}
 	workerCtx, workerCancel := context.WithCancel(context.Background())
+	cacheCtx, cacheCancel := context.WithCancel(context.Background())
 	a := &Agent{
 		cfg:           cfg,
 		hub:           h,
@@ -215,7 +225,10 @@ func newAgent(cfg config.File, h Hub, p Player, log *slog.Logger) (*Agent, error
 		drainNotify:   make(chan struct{}, 1),
 		workerCtx:     workerCtx,
 		workerCancel:  workerCancel,
+		cacheCtx:      cacheCtx,
+		cacheCancel:   cacheCancel,
 		screenWorkers: map[int]*screenWorker{},
+		runningCmds:   map[string]struct{}{},
 	}
 	_, _, a.telemetryInterval = health.TVMonitorSettings(nil)
 	if cfg.VoxelPath() {
@@ -350,22 +363,25 @@ func (a *Agent) loop(ctx context.Context) error {
 	schedule := time.NewTimer(time.Until(a.wake(a.now())))
 	defer schedule.Stop()
 
-	// Telemetry must not share the select with poll: cache downloads can
-	// last up to DownloadTimeout, and a stuck or merely slow channel would
-	// otherwise freeze hub snapshots for the whole transfer. Own goroutine
-	// keeps posting while cache fills.
-	go a.telemetryLoop(ctx)
-
-	// Package and config fetch stay off the tick select so a slow Hub
-	// download cannot push covering past late_threshold.
+	// Command poll stays off the tick select so a slow Hub call cannot
+	// push covering past late_threshold. Config, package, telemetry, and
+	// play-event POST wait for hub commands (or one-shot cold start).
 	a.pollWG.Add(1)
 	go func() {
 		defer a.pollWG.Done()
 		a.pollLoop(ctx)
 	}()
 
-	// Play-event POST must not share the schedule select: Hub latency on
-	// this path can exceed late_threshold.
+	// Voxel Ensure stays local on the previous telemetry-scale interval.
+	// Health of the broadcaster must not wait for a hub command or POST.
+	a.pollWG.Add(1)
+	go func() {
+		defer a.pollWG.Done()
+		a.ensureLoop(ctx)
+	}()
+
+	// drainLoop stays as a local waiter. Play events stay on disk until
+	// flush_play_events; notifyDrain must not POST on its own.
 	a.drainWG.Add(1)
 	go func() {
 		defer a.drainWG.Done()
@@ -389,6 +405,7 @@ func (a *Agent) loop(ctx context.Context) error {
 		case <-ctx.Done():
 			a.pollWG.Wait()
 			a.drainWG.Wait()
+			a.stopCache()
 			a.cacheWG.Wait()
 			a.stopWorkers()
 			return nil
@@ -409,13 +426,11 @@ func (a *Agent) loop(ctx context.Context) error {
 }
 
 func (a *Agent) drainLoop(ctx context.Context) {
-	a.drain(ctx)
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-a.drainNotify:
-			a.drain(ctx)
 		}
 	}
 }
@@ -430,20 +445,176 @@ func (a *Agent) notifyDrain() {
 	}
 }
 
+func commandPollDelay() time.Duration {
+	jitter := time.Duration(rand.IntN(31)-15) * time.Second
+	return 60*time.Second + jitter
+}
+
+func (a *Agent) nextCommandPollDelay() time.Duration {
+	if a.commandPollDelayFn != nil {
+		return a.commandPollDelayFn()
+	}
+	return commandPollDelay()
+}
+
 func (a *Agent) pollLoop(ctx context.Context) {
-	poll := time.NewTicker(a.cfg.PollInterval)
-	defer poll.Stop()
-	a.poll(ctx)
+	a.coldStartIfNeeded(ctx)
+	if !a.isReportPaused() {
+		a.pollCommands(ctx)
+	}
 	a.notifyPoll()
+	for {
+		timer := time.NewTimer(a.nextCommandPollDelay())
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+			// 401 pauses reporting, but the timer still GETs /commands so a
+			// later success can clear the pause the way the old poll did.
+			a.pollCommands(ctx)
+			a.maybeRetryMissingCache(ctx)
+			a.notifyPoll()
+		}
+	}
+}
+
+func (a *Agent) ensureLoop(ctx context.Context) {
+	interval := a.effectiveTelemetryInterval()
+	tick := time.NewTicker(interval)
+	defer tick.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-poll.C:
-			a.poll(ctx)
-			a.notifyPoll()
+		case <-tick.C:
+			if next := a.effectiveTelemetryInterval(); next != interval {
+				tick.Stop()
+				interval = next
+				tick = time.NewTicker(interval)
+			}
+			a.ensureBroadcasts(ctx)
 		}
 	}
+}
+
+func (a *Agent) effectiveTelemetryInterval() time.Duration {
+	a.stateMu.RLock()
+	interval := a.telemetryInterval
+	a.stateMu.RUnlock()
+	if interval > 0 {
+		return interval
+	}
+	_, _, d := health.TVMonitorSettings(nil)
+	return d
+}
+
+func (a *Agent) coldStartIfNeeded(ctx context.Context) {
+	if a.currentPackage() != nil || a.currentPending() != nil {
+		return
+	}
+	a.syncPackage(ctx)
+}
+
+func (a *Agent) syncPackage(ctx context.Context) {
+	a.poll(ctx)
+}
+
+func stationCommandOK(id string, finished time.Time) hub.CommandResult {
+	return hub.CommandResult{CommandID: id, OK: true, FinishedAt: finished.UTC()}
+}
+
+func stationCommandFail(id, msg string, finished time.Time) hub.CommandResult {
+	if msg == "" {
+		msg = "command failed"
+	}
+	return hub.CommandResult{CommandID: id, OK: false, Error: &msg, FinishedAt: finished.UTC()}
+}
+
+func (a *Agent) maybeRetryMissingCache(ctx context.Context) {
+	cfg := a.currentHubConfig()
+	if cfg == nil {
+		return
+	}
+	now := a.now()
+	if _, err := hours.LoadLocation(cfg.TimeZone); err != nil {
+		a.logBadTimeZone(cfg.TimeZone, err)
+	}
+	open := hours.OpenAt(cfg.TimeZone, cfg.OperatingHours, now)
+	night := hours.NightStarted(cfg.TimeZone, cfg.OperatingHours, now)
+	if !open && !night {
+		return
+	}
+	if a.packageHasMissingMedia() || a.pendingReadyToPromote() {
+		a.kickCache(ctx)
+	}
+}
+
+func (a *Agent) pendingReadyToPromote() bool {
+	pending := a.currentPending()
+	return pending != nil && a.packageMediaReady(*pending)
+}
+
+func (a *Agent) nightNow() bool {
+	cfg := a.currentHubConfig()
+	if cfg == nil {
+		return false
+	}
+	if _, err := hours.LoadLocation(cfg.TimeZone); err != nil {
+		a.logBadTimeZone(cfg.TimeZone, err)
+	}
+	return hours.NightStarted(cfg.TimeZone, cfg.OperatingHours, a.now())
+}
+
+func (a *Agent) cacheLocation(tz string) *time.Location {
+	loc, err := hours.LoadLocation(tz)
+	if err != nil {
+		a.logBadTimeZone(tz, err)
+		return nil
+	}
+	return loc
+}
+
+func (a *Agent) logBadTimeZone(tz string, err error) {
+	if a.log == nil {
+		return
+	}
+	a.logOnce("tz:"+tz, func() {
+		a.log.Error("time zone", "time_zone", tz, "err", err.Error())
+	})
+}
+
+func (a *Agent) cacheToday() string {
+	tz := ""
+	if cfg := a.currentHubConfig(); cfg != nil {
+		tz = cfg.TimeZone
+	}
+	loc := a.cacheLocation(tz)
+	if loc == nil {
+		return ""
+	}
+	return a.now().In(loc).Format("2006-01-02")
+}
+
+func (a *Agent) cacheDownloadItems(pkg *hub.Package) []cache.Item {
+	return mediaItemsForCache(pkg, a.cacheToday(), a.nightNow())
+}
+
+func (a *Agent) packageHasMissingMedia() bool {
+	if a.cache == nil {
+		return false
+	}
+	for _, pkg := range []*hub.Package{a.currentPackage(), a.currentPending()} {
+		if pkg == nil {
+			continue
+		}
+		for _, item := range a.cacheDownloadItems(pkg) {
+			if !a.cache.Available(item.ID, item.URL) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (a *Agent) notifyPoll() {
@@ -456,25 +627,6 @@ func (a *Agent) notifyPoll() {
 	}
 }
 
-func (a *Agent) telemetryLoop(ctx context.Context) {
-	interval := a.effectiveTelemetryInterval()
-	tele := time.NewTicker(interval)
-	defer tele.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-tele.C:
-			if next := a.effectiveTelemetryInterval(); next != interval {
-				tele.Stop()
-				interval = next
-				tele = time.NewTicker(interval)
-			}
-			a.postTelemetry(ctx)
-		}
-	}
-}
-
 func resetScheduleTimer(t *time.Timer, wakeAt time.Time) {
 	next := time.Until(wakeAt)
 	if !t.Stop() {
@@ -484,17 +636,6 @@ func resetScheduleTimer(t *time.Timer, wakeAt time.Time) {
 		}
 	}
 	t.Reset(next)
-}
-
-func (a *Agent) effectiveTelemetryInterval() time.Duration {
-	a.stateMu.RLock()
-	interval := a.telemetryInterval
-	a.stateMu.RUnlock()
-	if interval > 0 {
-		return interval
-	}
-	_, _, d := health.TVMonitorSettings(nil)
-	return d
 }
 
 func (a *Agent) currentPackage() *hub.Package {
@@ -551,37 +692,73 @@ func (a *Agent) setReportPaused(paused bool) {
 }
 
 func (a *Agent) poll(ctx context.Context) {
+	_, _ = a.syncHubPackage(ctx, true)
+}
+
+// syncHubPackage fetches config then package. packageOK is true when the
+// package was accepted or the hub returned 304 after a v3 package was
+// already accepted. configStored is true only when FetchConfig and
+// storeConfig both succeeded. When requireConfig is set (sync_package and
+// cold start), a config fetch or store failure skips package accept so
+// the previous package stays.
+func (a *Agent) syncHubPackage(ctx context.Context, requireConfig bool) (configStored bool, packageOK bool) {
+	a.syncMu.Lock()
+	defer a.syncMu.Unlock()
 	cfg, err := a.hub.FetchConfig(ctx)
 	if errors.Is(err, hub.ErrUnauthorized) {
 		a.pauseToken()
-		return
+		return false, false
 	}
 	var cfgOK *hub.Config
 	if err != nil {
 		a.log.Error("hub config", "err", err.Error())
+		if requireConfig {
+			return false, false
+		}
 	} else {
 		cfgOK = &cfg
+	}
+	if requireConfig && cfgOK != nil {
+		if storeErr := a.storeConfig(*cfgOK); storeErr != nil {
+			a.log.Error("store config", "err", storeErr.Error())
+			return false, false
+		}
+		configStored = true
 	}
 	pkg, notMod, err := a.hub.FetchPackage(ctx, a.fetchETag())
 	if errors.Is(err, hub.ErrUnauthorized) {
 		a.pauseToken()
-		return
+		return false, false
 	}
 	if err != nil {
 		a.log.Error("hub package", "err", err.Error())
-		if cfgOK != nil {
-			_ = a.storeConfig(*cfgOK)
+		if cfgOK != nil && !configStored {
+			if storeErr := a.storeConfig(*cfgOK); storeErr == nil {
+				configStored = true
+			} else {
+				a.log.Error("store config", "err", storeErr.Error())
+			}
 		}
-		// Do not starve remote commands, play-event draining, or missing
-		// cache downloads for an already loaded package when FetchPackage fails.
+		// Do not starve play-event drain notify or missing cache
+		// downloads for an already loaded package when FetchPackage fails.
 		a.afterPoll(ctx)
 		if a.currentPackage() != nil || a.currentPending() != nil {
 			a.kickCache(ctx)
 		}
-		return
+		return configStored, false
 	}
-	if cfgOK != nil {
-		_ = a.storeConfig(*cfgOK)
+	if cfgOK != nil && !configStored {
+		if storeErr := a.storeConfig(*cfgOK); storeErr == nil {
+			configStored = true
+		} else {
+			a.log.Error("store config", "err", storeErr.Error())
+			if requireConfig {
+				return false, false
+			}
+		}
+	}
+	if requireConfig && !configStored {
+		return false, false
 	}
 	if notMod {
 		if !a.hasV3Source() {
@@ -590,7 +767,7 @@ func (a *Agent) poll(ctx context.Context) {
 			if a.currentPackage() != nil || a.currentPending() != nil {
 				a.kickCache(ctx)
 			}
-			return
+			return configStored, false
 		}
 		a.setReportPaused(false)
 		a.log.Info("poll", "result", "not_modified")
@@ -602,16 +779,17 @@ func (a *Agent) poll(ctx context.Context) {
 			a.kickCache(ctx)
 		}
 		a.afterPoll(ctx)
-		return
+		return configStored, true
 	}
 	if err := a.acceptPackage(pkg); err != nil {
 		a.log.Error("store package", "err", err.Error())
 		a.afterPoll(ctx)
-		return
+		return configStored, false
 	}
 	a.setReportPaused(false)
 	a.kickCache(ctx)
 	a.afterPoll(ctx)
+	return configStored, true
 }
 
 func (a *Agent) acceptPackage(pkg hub.Package) error {
@@ -663,8 +841,25 @@ func (a *Agent) markV3Source() error {
 	return nil
 }
 
-func (a *Agent) kickCache(ctx context.Context) {
+func (a *Agent) cacheContext() context.Context {
+	if a.cacheCtx != nil {
+		return a.cacheCtx
+	}
+	return context.Background()
+}
+
+func (a *Agent) stopCache() {
+	if a.cacheCancel != nil {
+		a.cacheCancel()
+	}
+}
+
+func (a *Agent) kickCache(context.Context) {
 	if a.cache == nil {
+		return
+	}
+	ctx := a.cacheContext()
+	if ctx.Err() != nil {
 		return
 	}
 	a.cacheMu.Lock()
@@ -708,21 +903,37 @@ func (a *Agent) runCachePass(ctx context.Context) {
 	if current == nil && pending == nil {
 		return
 	}
+	night := a.nightNow()
+	today := a.cacheToday()
 	keep := map[int]struct{}{}
-	var items []cache.Item
+	var todayItems, laterItems []cache.Item
 	if current != nil {
 		for _, item := range mediaItemsOf(current) {
 			keep[item.ID] = struct{}{}
-			items = append(items, item)
+		}
+		todayItems = append(todayItems, mediaItemsForCache(current, today, false)...)
+		if night {
+			laterItems = append(laterItems, laterHorizonItems(current, today)...)
 		}
 	}
 	if pending != nil {
 		for _, item := range mediaItemsOf(pending) {
 			keep[item.ID] = struct{}{}
-			items = append(items, item)
+		}
+		todayItems = append(todayItems, mediaItemsForCache(pending, today, false)...)
+		if night {
+			laterItems = append(laterItems, laterHorizonItems(pending, today)...)
 		}
 	}
-	if err := a.cache.ReconcileKeep(ctx, a.cfg.HubBaseURL, uniqueItems(items), keep); err != nil {
+	items := uniqueItems(append(todayItems, laterItems...))
+	laterKeys := laterOnlyKeys(todayItems, laterItems)
+	allow := func(item cache.Item) bool {
+		if _, later := laterKeys[itemKey(item)]; !later {
+			return true
+		}
+		return a.nightNow()
+	}
+	if err := a.cache.ReconcileKeepIf(ctx, a.cfg.HubBaseURL, items, keep, allow); err != nil {
 		a.log.Error("cache", "err", err.Error())
 	}
 	pending = a.currentPending()
@@ -733,6 +944,23 @@ func (a *Agent) runCachePass(ctx context.Context) {
 		}
 		a.log.Info("poll", "result", "package")
 		a.notifyCache()
+		return
+	}
+	a.commitLiveStaged()
+}
+
+func (a *Agent) commitLiveStaged() {
+	if a.cache == nil {
+		return
+	}
+	a.promoteMu.Lock()
+	defer a.promoteMu.Unlock()
+	current := a.currentPackage()
+	if current == nil {
+		return
+	}
+	if err := a.cache.CommitStaged(mediaItemsOf(current)); err != nil {
+		a.log.Error("commit staged", "err", err.Error())
 	}
 }
 
@@ -746,10 +974,7 @@ func (a *Agent) notifyCache() {
 	}
 }
 
-func (a *Agent) afterPoll(ctx context.Context) {
-	if !a.isReportPaused() {
-		a.pollCommands(ctx)
-	}
+func (a *Agent) afterPoll(context.Context) {
 	a.notifyDrain()
 }
 
@@ -763,11 +988,48 @@ func (a *Agent) pollCommands(ctx context.Context) {
 		a.log.Error("hub commands", "err", err.Error())
 		return
 	}
+	// A successful command poll is the quiet-loop equivalent of the old
+	// config/package 200/304: it proves the token works again. Telemetry,
+	// package, config, and play-event posts still wait for hub commands.
+	a.setReportPaused(false)
 	if len(resp.Commands) == 0 {
 		return
 	}
-	commands := append([]hub.Command(nil), resp.Commands...)
-	go a.runCommands(context.WithoutCancel(ctx), commands)
+	commands := a.takeNewCommands(resp.Commands)
+	if len(commands) == 0 {
+		return
+	}
+	go func() {
+		defer a.releaseCommands(commands)
+		a.runCommands(context.WithoutCancel(ctx), commands)
+	}()
+}
+
+func (a *Agent) takeNewCommands(cmds []hub.Command) []hub.Command {
+	a.cmdRunMu.Lock()
+	defer a.cmdRunMu.Unlock()
+	if a.runningCmds == nil {
+		a.runningCmds = map[string]struct{}{}
+	}
+	out := make([]hub.Command, 0, len(cmds))
+	for _, cmd := range cmds {
+		if cmd.ID != "" {
+			if _, running := a.runningCmds[cmd.ID]; running {
+				continue
+			}
+			a.runningCmds[cmd.ID] = struct{}{}
+		}
+		out = append(out, cmd)
+	}
+	return out
+}
+
+func (a *Agent) releaseCommands(cmds []hub.Command) {
+	a.cmdRunMu.Lock()
+	defer a.cmdRunMu.Unlock()
+	for _, cmd := range cmds {
+		delete(a.runningCmds, cmd.ID)
+	}
 }
 
 func (a *Agent) runCommands(ctx context.Context, cmds []hub.Command) {
@@ -784,7 +1046,8 @@ func (a *Agent) runCommands(ctx context.Context, cmds []hub.Command) {
 			})
 			continue
 		}
-		if cmd.Type == "fetch_screens" {
+		switch cmd.Type {
+		case "fetch_screens":
 			res := commands.FetchScreens(cmd, a.leaseFile.Active, a.now())
 			if res.OK && res.Result != nil {
 				res.Result.Screens = a.keepAndroidTVs(ctx, res.Result.Screens)
@@ -792,6 +1055,15 @@ func (a *Agent) runCommands(ctx context.Context, cmds []hub.Command) {
 				a.ensureVoxelOnScreens(ctx, res.Result.Screens)
 			}
 			results = append(results, res)
+			continue
+		case "report_telemetry":
+			results = append(results, a.runReportTelemetry(ctx, cmd))
+			continue
+		case "sync_package":
+			results = append(results, a.runSyncPackage(ctx, cmd))
+			continue
+		case "flush_play_events":
+			results = append(results, a.runFlushPlayEvents(ctx, cmd))
 			continue
 		}
 		results = append(results, exec.Run(ctx, cmd))
@@ -1000,17 +1272,75 @@ func (a *Agent) commandExecutor() commandRunner {
 	}
 }
 
-func (a *Agent) postTelemetry(ctx context.Context) {
+func (a *Agent) runReportTelemetry(ctx context.Context, cmd hub.Command) hub.CommandResult {
+	if err := a.postTelemetry(ctx); err != nil {
+		return stationCommandFail(cmd.ID, err.Error(), a.now())
+	}
+	return stationCommandOK(cmd.ID, a.now())
+}
+
+func (a *Agent) runSyncPackage(ctx context.Context, cmd hub.Command) hub.CommandResult {
+	configStored, packageOK := a.syncHubPackage(ctx, true)
+	if configStored && packageOK {
+		a.notifyPoll()
+		return stationCommandOK(cmd.ID, a.now())
+	}
+	return stationCommandFail(cmd.ID, "sync_package failed", a.now())
+}
+
+const flushPlayEventsBudget = 2 * time.Minute
+const flushPlayEventsRetryWait = 200 * time.Millisecond
+const flushPlayEventsRetryMax = 5 * time.Second
+
+func (a *Agent) runFlushPlayEvents(ctx context.Context, cmd hub.Command) hub.CommandResult {
+	deadline := time.Now().Add(flushPlayEventsBudget)
+	wait := flushPlayEventsRetryWait
+	for {
+		a.drain(ctx)
+		_, queued, err := a.queue.Peek()
+		if err != nil {
+			return stationCommandFail(cmd.ID, err.Error(), a.now())
+		}
+		if !queued {
+			return stationCommandOK(cmd.ID, a.now())
+		}
+		if a.isReportPaused() || ctx.Err() != nil || !time.Now().Before(deadline) {
+			return stationCommandFail(cmd.ID, "play events remain", a.now())
+		}
+		sleep := wait
+		if remain := time.Until(deadline); remain < sleep {
+			sleep = remain
+		}
+		if sleep <= 0 {
+			return stationCommandFail(cmd.ID, "play events remain", a.now())
+		}
+		timer := time.NewTimer(sleep)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return stationCommandFail(cmd.ID, "play events remain", a.now())
+		case <-timer.C:
+		}
+		wait *= 2
+		if wait > flushPlayEventsRetryMax {
+			wait = flushPlayEventsRetryMax
+		}
+	}
+}
+
+func (a *Agent) postTelemetry(ctx context.Context) error {
 	if a.isReportPaused() {
-		return
+		return errors.New("reporting paused")
 	}
 	tel := a.buildTelemetry(ctx)
 	if err := a.hub.PostTelemetry(ctx, tel); errors.Is(err, hub.ErrUnauthorized) {
 		a.pauseToken()
-		return
+		return err
 	} else if err != nil {
 		a.log.Error("hub telemetry", "err", err.Error())
+		return err
 	}
+	return nil
 }
 
 func (a *Agent) buildTelemetry(ctx context.Context) hub.Telemetry {
@@ -1298,7 +1628,9 @@ func (a *Agent) screenWorker(screenID int, serial string) *screenWorker {
 		return w
 	}
 	if serial != "" {
+		w.mu.Lock()
 		w.serial = serial
+		w.mu.Unlock()
 	}
 	return w
 }
@@ -1320,7 +1652,10 @@ func (a *Agent) runScreenWorker(w *screenWorker) {
 			if job.startCtx != nil {
 				ctx = job.startCtx
 			}
-			a.apply(ctx, w.serial, job.cmd)
+			w.mu.Lock()
+			serial := w.serial
+			w.mu.Unlock()
+			a.apply(ctx, serial, job.cmd)
 			if job.cmd.Kind == schedule.KindStart {
 				a.finishStart(job.cmd.ScreenID, job.cmd)
 			}
@@ -1630,6 +1965,14 @@ func (a *Agent) mediaItems() []cache.Item {
 }
 
 func mediaItemsOf(pkg *hub.Package) []cache.Item {
+	return mediaItemsForCache(pkg, "", true)
+}
+
+// mediaItemsForCache is the download set for a cache pass. keep is built
+// separately from every complete media id. Night downloads every wanted
+// clip; otherwise only entries whose ForDate is today. A missing ForDate
+// counts as today so older single-day packages still download.
+func mediaItemsForCache(pkg *hub.Package, today string, night bool) []cache.Item {
 	if pkg == nil {
 		return nil
 	}
@@ -1638,6 +1981,9 @@ func mediaItemsOf(pkg *hub.Package) []cache.Item {
 	for _, raw := range pkg.Entries {
 		id, rawURL, mime := raw.Media.ID, raw.Media.URL, raw.Media.MimeType
 		if !raw.Media.Complete() {
+			continue
+		}
+		if !night && raw.ForDate != "" && raw.ForDate != today {
 			continue
 		}
 		if _, ok := seen[id]; !ok {
@@ -1656,7 +2002,7 @@ func uniqueItems(items []cache.Item) []cache.Item {
 	seen := map[string]struct{}{}
 	out := make([]cache.Item, 0, len(items))
 	for _, item := range items {
-		key := strconv.Itoa(item.ID) + "\x00" + item.URL
+		key := itemKey(item)
 		if _, ok := seen[key]; ok {
 			continue
 		}
@@ -1666,11 +2012,73 @@ func uniqueItems(items []cache.Item) []cache.Item {
 	return out
 }
 
+func itemKey(item cache.Item) string {
+	return strconv.Itoa(item.ID) + "\x00" + item.URL
+}
+
+func itemKeySet(items []cache.Item) map[string]struct{} {
+	out := map[string]struct{}{}
+	for _, item := range items {
+		out[itemKey(item)] = struct{}{}
+	}
+	return out
+}
+
+func laterHorizonItems(pkg *hub.Package, today string) []cache.Item {
+	todayItems := mediaItemsForCache(pkg, today, false)
+	todayKeys := itemKeySet(todayItems)
+	var later []cache.Item
+	for _, item := range mediaItemsForCache(pkg, today, true) {
+		if _, ok := todayKeys[itemKey(item)]; ok {
+			continue
+		}
+		later = append(later, item)
+	}
+	return later
+}
+
+// laterOnlyKeys is the night-end skip set. A clip that is today's clip in
+// either package stays downloadable after night ends, even if the other
+// package lists the same clip on a later date.
+func laterOnlyKeys(todayItems, laterItems []cache.Item) map[string]struct{} {
+	todayKeys := itemKeySet(uniqueItems(todayItems))
+	out := map[string]struct{}{}
+	for _, item := range uniqueItems(laterItems) {
+		key := itemKey(item)
+		if _, today := todayKeys[key]; today {
+			continue
+		}
+		out[key] = struct{}{}
+	}
+	return out
+}
+
+func packageHasDatedMedia(pkg hub.Package) bool {
+	for _, raw := range pkg.Entries {
+		if raw.Media.Complete() && raw.ForDate != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *Agent) cacheZoneUnloadable() bool {
+	cfg := a.currentHubConfig()
+	if cfg == nil || cfg.TimeZone == "" {
+		return false
+	}
+	_, err := hours.LoadLocation(cfg.TimeZone)
+	return err != nil
+}
+
 func (a *Agent) packageMediaReady(pkg hub.Package) bool {
 	if a.cache == nil {
 		return true
 	}
-	for _, item := range mediaItemsOf(&pkg) {
+	if a.cacheZoneUnloadable() && packageHasDatedMedia(pkg) {
+		return false
+	}
+	for _, item := range a.cacheDownloadItems(&pkg) {
 		if !a.cache.Available(item.ID, item.URL) {
 			return false
 		}
@@ -1706,6 +2114,8 @@ func (a *Agent) storeConfig(cfg hub.Config) error {
 	if err != nil {
 		return err
 	}
+	a.hubRawMu.Lock()
+	defer a.hubRawMu.Unlock()
 	if a.hubRaw != nil && bytes.Equal(a.hubRaw, raw) {
 		copied := cfg
 		a.stateMu.Lock()

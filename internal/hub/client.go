@@ -52,11 +52,18 @@ type TVMonitor struct {
 	TelemetryIntervalSeconds  int  `json:"telemetry_interval_seconds"`
 }
 
+type HoursWindow struct {
+	Start string `json:"start"`
+	End   string `json:"end"`
+}
+
 type Config struct {
-	StationID         int        `json:"station_id"`
-	OfflineCacheHours int        `json:"offline_cache_hours"`
-	Screens           []Screen   `json:"screens"`
-	TVMonitor         *TVMonitor `json:"tv_monitor"`
+	StationID         int                      `json:"station_id"`
+	OfflineCacheHours int                      `json:"offline_cache_hours"`
+	TimeZone          string                   `json:"time_zone"`
+	OperatingHours    map[string][]HoursWindow `json:"operating_hours"`
+	Screens           []Screen                 `json:"screens"`
+	TVMonitor         *TVMonitor               `json:"tv_monitor"`
 }
 
 type Telemetry struct {
