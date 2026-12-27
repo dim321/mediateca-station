@@ -1485,7 +1485,9 @@ func (a *Agent) screenWorker(screenID int, serial string) *screenWorker {
 		return w
 	}
 	if serial != "" {
+		w.mu.Lock()
 		w.serial = serial
+		w.mu.Unlock()
 	}
 	return w
 }
@@ -1507,7 +1509,10 @@ func (a *Agent) runScreenWorker(w *screenWorker) {
 			if job.startCtx != nil {
 				ctx = job.startCtx
 			}
-			a.apply(ctx, w.serial, job.cmd)
+			w.mu.Lock()
+			serial := w.serial
+			w.mu.Unlock()
+			a.apply(ctx, serial, job.cmd)
 			if job.cmd.Kind == schedule.KindStart {
 				a.finishStart(job.cmd.ScreenID, job.cmd)
 			}
