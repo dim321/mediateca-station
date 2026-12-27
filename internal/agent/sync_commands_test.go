@@ -400,10 +400,9 @@ func TestOpenHoursTimerRetriesMissingClip(t *testing.T) {
 	}
 
 	deadline = time.Now().Add(2 * time.Second)
-	for hits.Load() == 0 && time.Now().Before(deadline) {
+	for (hits.Load() == 0 || !a.cache.Ready(19, "/clip.ts")) && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)
 	}
-	waitCache(t, a)
 	cancel()
 	<-done
 
@@ -472,10 +471,9 @@ func TestNightPollLoopKicksCache(t *testing.T) {
 	}
 
 	deadline = time.Now().Add(2 * time.Second)
-	for hits.Load() == 0 && time.Now().Before(deadline) {
+	for (hits.Load() == 0 || !a.cache.Ready(19, "/clip.ts")) && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)
 	}
-	waitCache(t, a)
 	cancel()
 	<-done
 
@@ -566,7 +564,6 @@ func TestUnknownHoursTimerDoesNotDownloadMissingClip(t *testing.T) {
 	for h.commandFetches() < afterStart+3 && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)
 	}
-	waitCache(t, a)
 	cancel()
 	<-done
 
@@ -634,7 +631,6 @@ func TestGapTimerDoesNotRetryMissingClip(t *testing.T) {
 	for h.commandFetches() < afterStart+3 && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)
 	}
-	waitCache(t, a)
 	cancel()
 	<-done
 
@@ -1611,6 +1607,163 @@ func TestFlushPlayEventsRetriesRetryablePost(t *testing.T) {
 	}
 	if len(posted) != 1 || posted[0].CommandID != "cmd_flush_retry" || !posted[0].OK {
 		t.Fatalf("results %+v", posted)
+	}
+}
+
+func TestUnloadableZoneKeepsPreviousDatedPackage(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+	prev := datedHorizonPackage(now)
+	prev.HeaderETag = `"prev-dated"`
+	seedMedia(t, dir, 1, "/today.ts")
+	seedMedia(t, dir, 2, "/tomorrow.ts")
+	writeDiskPackage(t, dir, prev)
+
+	badCfg := openHoursConfig()
+	badCfg.TimeZone = "Krasnoyarsk"
+	writeDiskConfig(t, dir, badCfg)
+
+	next := datedHorizonPackage(now)
+	next.HeaderETag = `"next-dated"`
+	next.Entries[0].Media.ID = 52
+	next.Entries[0].Media.URL = "/next-today.ts"
+	next.Entries[1].Media.ID = 53
+	next.Entries[1].Media.URL = "/next-tomorrow.ts"
+	h := &fakeHub{
+		cfg: badCfg,
+		pkg: next,
+		commands: []hub.Command{{
+			ID: "cmd_sync_bad_tz", Type: "sync_package", ScreenAbsent: true, IssuedAt: "2026-12-28T10:00:00Z",
+		}},
+	}
+	a, _ := newTestAgent(t, testCfg(dir), h, &fakePlayer{})
+	a.now = func() time.Time { return now }
+
+	a.pollCommands(context.Background())
+	posted := waitCommandResults(t, h, 1)
+	waitCache(t, a)
+
+	if len(posted) != 1 || posted[0].CommandID != "cmd_sync_bad_tz" {
+		t.Fatalf("results %+v", posted)
+	}
+	got := a.currentPackage()
+	if got == nil || got.HeaderETag != `"prev-dated"` {
+		t.Fatalf("previous package replaced: %+v pending=%+v", got, a.currentPending())
+	}
+	if _, err := os.Stat(filepath.Join(dir, "media", "1")); err != nil {
+		t.Fatal("current clip pruned after unloadable zone package")
+	}
+	if !a.cache.Ready(1, "/today.ts") {
+		t.Fatal("current clip is no longer ready")
+	}
+}
+
+func TestNightEndDownloadsClipThatIsTodayInOtherPackage(t *testing.T) {
+	var todayHits, sharedHits atomic.Int32
+	releaseToday := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/today-a.ts", "/today-b.ts":
+			todayHits.Add(1)
+			select {
+			case <-releaseToday:
+			case <-r.Context().Done():
+				return
+			}
+			_, _ = w.Write([]byte(r.URL.Path))
+		case "/shared.ts":
+			sharedHits.Add(1)
+			_, _ = w.Write([]byte("shared"))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	night := time.Date(2026, 12, 28, 19, 0, 0, 0, time.UTC)
+	morning := time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC)
+	todayStart := night.Add(-9 * time.Hour).UTC().Format(time.RFC3339)
+	todayStartB := night.Add(-8 * time.Hour).UTC().Format(time.RFC3339)
+	laterStart := night.Add(15 * time.Hour).UTC().Format(time.RFC3339)
+	current := hub.Package{
+		HeaderETag: `"live-shared"`,
+		Entries: []hub.Entry{
+			{
+				ForDate:         "2026-12-28",
+				Position:        1,
+				StartsAt:        &todayStart,
+				DurationSeconds: 30,
+				ScreenIDs:       []int{7},
+				Media:           hub.Media{ID: 1, URL: "/today-a.ts", MimeType: "video/mp2t"},
+			},
+			{
+				ForDate:         "2026-12-28",
+				Position:        2,
+				StartsAt:        &todayStartB,
+				DurationSeconds: 30,
+				ScreenIDs:       []int{7},
+				Media:           hub.Media{ID: 2, URL: "/today-b.ts", MimeType: "video/mp2t"},
+			},
+			{
+				ForDate:         "2026-12-28",
+				Position:        3,
+				StartsAt:        &todayStart,
+				DurationSeconds: 30,
+				ScreenIDs:       []int{7},
+				Media:           hub.Media{ID: 5, URL: "/shared.ts", MimeType: "video/mp2t"},
+			},
+		},
+	}
+	pending := hub.Package{
+		HeaderETag: `"pending-shared"`,
+		Entries: []hub.Entry{
+			{
+				ForDate:         "2026-12-29",
+				Position:        1,
+				StartsAt:        &laterStart,
+				DurationSeconds: 30,
+				ScreenIDs:       []int{7},
+				Media:           hub.Media{ID: 5, URL: "/shared.ts", MimeType: "video/mp2t"},
+			},
+		},
+	}
+	writeDiskPackage(t, dir, current)
+	writeDiskPending(t, dir, pending)
+	hoursCfg := openHoursConfig()
+	hoursCfg.OperatingHours["tue"] = []hub.HoursWindow{{Start: "09:00", End: "18:00"}}
+	writeDiskConfig(t, dir, hoursCfg)
+
+	cfg := testCfg(dir)
+	cfg.HubBaseURL = srv.URL
+	a, _ := newTestAgent(t, cfg, &fakeHub{cfg: hoursCfg, pkg: pending}, &fakePlayer{})
+	var clock atomic.Int64
+	clock.Store(night.UnixNano())
+	a.now = func() time.Time { return time.Unix(0, clock.Load()).UTC() }
+
+	a.kickCache(context.Background())
+	deadline := time.Now().Add(2 * time.Second)
+	for todayHits.Load() < 2 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if todayHits.Load() < 2 {
+		close(releaseToday)
+		t.Fatal("night cache did not start both today downloads")
+	}
+	if sharedHits.Load() != 0 {
+		close(releaseToday)
+		t.Fatal("shared download started while today slots were held")
+	}
+
+	clock.Store(morning.UnixNano())
+	close(releaseToday)
+	waitCache(t, a)
+
+	if sharedHits.Load() < 1 {
+		t.Fatal("clip that is today in the pending package was skipped after night ended")
+	}
+	if !a.cache.Available(5, "/shared.ts") {
+		t.Fatal("shared clip was not stored after night ended")
 	}
 }
 

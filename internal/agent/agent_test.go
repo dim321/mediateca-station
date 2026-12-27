@@ -422,16 +422,17 @@ func tickWait(t *testing.T, a *Agent) {
 
 func waitCache(t *testing.T, a *Agent) {
 	t.Helper()
-	done := make(chan struct{})
-	go func() {
-		a.waitCacheIdle()
-		close(done)
-	}()
-	select {
-	case <-done:
-	case <-time.After(3 * time.Second):
-		t.Fatal("cache did not become idle")
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		a.cacheMu.Lock()
+		running := a.cacheRunning
+		a.cacheMu.Unlock()
+		if !running {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
+	t.Fatal("cache did not become idle")
 }
 
 func TestTickVoxelPathUsesAir(t *testing.T) {

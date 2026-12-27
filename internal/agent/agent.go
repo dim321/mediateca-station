@@ -926,7 +926,7 @@ func (a *Agent) runCachePass(ctx context.Context) {
 		}
 	}
 	items := uniqueItems(append(todayItems, laterItems...))
-	laterKeys := itemKeySet(uniqueItems(laterItems))
+	laterKeys := laterOnlyKeys(todayItems, laterItems)
 	allow := func(item cache.Item) bool {
 		if _, later := laterKeys[itemKey(item)]; !later {
 			return true
@@ -946,10 +946,21 @@ func (a *Agent) runCachePass(ctx context.Context) {
 		a.notifyCache()
 		return
 	}
-	if current = a.currentPackage(); current != nil {
-		if err := a.cache.CommitStaged(mediaItemsOf(current)); err != nil {
-			a.log.Error("commit staged", "err", err.Error())
-		}
+	a.commitLiveStaged()
+}
+
+func (a *Agent) commitLiveStaged() {
+	if a.cache == nil {
+		return
+	}
+	a.promoteMu.Lock()
+	defer a.promoteMu.Unlock()
+	current := a.currentPackage()
+	if current == nil {
+		return
+	}
+	if err := a.cache.CommitStaged(mediaItemsOf(current)); err != nil {
+		a.log.Error("commit staged", "err", err.Error())
 	}
 }
 
@@ -1277,11 +1288,13 @@ func (a *Agent) runSyncPackage(ctx context.Context, cmd hub.Command) hub.Command
 	return stationCommandFail(cmd.ID, "sync_package failed", a.now())
 }
 
-const flushPlayEventsBudget = 15 * time.Minute
+const flushPlayEventsBudget = 2 * time.Minute
 const flushPlayEventsRetryWait = 200 * time.Millisecond
+const flushPlayEventsRetryMax = 5 * time.Second
 
 func (a *Agent) runFlushPlayEvents(ctx context.Context, cmd hub.Command) hub.CommandResult {
 	deadline := time.Now().Add(flushPlayEventsBudget)
+	wait := flushPlayEventsRetryWait
 	for {
 		a.drain(ctx)
 		_, queued, err := a.queue.Peek()
@@ -1294,12 +1307,23 @@ func (a *Agent) runFlushPlayEvents(ctx context.Context, cmd hub.Command) hub.Com
 		if a.isReportPaused() || ctx.Err() != nil || !time.Now().Before(deadline) {
 			return stationCommandFail(cmd.ID, "play events remain", a.now())
 		}
-		timer := time.NewTimer(flushPlayEventsRetryWait)
+		sleep := wait
+		if remain := time.Until(deadline); remain < sleep {
+			sleep = remain
+		}
+		if sleep <= 0 {
+			return stationCommandFail(cmd.ID, "play events remain", a.now())
+		}
+		timer := time.NewTimer(sleep)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
 			return stationCommandFail(cmd.ID, "play events remain", a.now())
 		case <-timer.C:
+		}
+		wait *= 2
+		if wait > flushPlayEventsRetryMax {
+			wait = flushPlayEventsRetryMax
 		}
 	}
 }
@@ -2013,9 +2037,46 @@ func laterHorizonItems(pkg *hub.Package, today string) []cache.Item {
 	return later
 }
 
+// laterOnlyKeys is the night-end skip set. A clip that is today's clip in
+// either package stays downloadable after night ends, even if the other
+// package lists the same clip on a later date.
+func laterOnlyKeys(todayItems, laterItems []cache.Item) map[string]struct{} {
+	todayKeys := itemKeySet(uniqueItems(todayItems))
+	out := map[string]struct{}{}
+	for _, item := range uniqueItems(laterItems) {
+		key := itemKey(item)
+		if _, today := todayKeys[key]; today {
+			continue
+		}
+		out[key] = struct{}{}
+	}
+	return out
+}
+
+func packageHasDatedMedia(pkg hub.Package) bool {
+	for _, raw := range pkg.Entries {
+		if raw.Media.Complete() && raw.ForDate != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *Agent) cacheZoneUnloadable() bool {
+	cfg := a.currentHubConfig()
+	if cfg == nil || cfg.TimeZone == "" {
+		return false
+	}
+	_, err := hours.LoadLocation(cfg.TimeZone)
+	return err != nil
+}
+
 func (a *Agent) packageMediaReady(pkg hub.Package) bool {
 	if a.cache == nil {
 		return true
+	}
+	if a.cacheZoneUnloadable() && packageHasDatedMedia(pkg) {
+		return false
 	}
 	for _, item := range a.cacheDownloadItems(&pkg) {
 		if !a.cache.Available(item.ID, item.URL) {
