@@ -1484,9 +1484,6 @@ func TestColdStartDoesNotStorePackageWhenConfigFails(t *testing.T) {
 	a.coldStartIfNeeded(context.Background())
 	waitCache(t, a)
 
-	if h.packageFetches() != 0 && a.currentPackage() == nil && a.currentPending() == nil {
-		// Package fetch may be skipped once config is required.
-	}
 	if a.currentPackage() != nil || a.currentPending() != nil {
 		t.Fatal("cold start stored a package without stored config")
 	}
