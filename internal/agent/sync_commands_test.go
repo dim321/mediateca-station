@@ -583,6 +583,65 @@ func TestMaybeNightCacheSkipsDuringOpenHours(t *testing.T) {
 	}
 }
 
+func TestCommandPollTimerReTicksPlaybackAfterClockCorrection(t *testing.T) {
+	dir := t.TempDir()
+	playAt := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+	staleNow := playAt.Add(-48 * time.Hour)
+	correctedNow := playAt.Add(1 * time.Second)
+	seedReady(t, dir, 19, "/clip.ts")
+	pkg := pkgAt(playAt, 19, []int{7})
+	writeDiskPackage(t, dir, pkg)
+
+	h := &fakeHub{
+		cfg: hub.Config{Screens: []hub.Screen{{ID: 7, ADBSerial: "192.168.1.21:5555"}}},
+		pkg: pkg,
+	}
+	p := &fakePlayer{}
+	cfg := testCfg(dir)
+	a, buf := newTestAgent(t, cfg, h, p)
+
+	var clock atomic.Int64
+	clock.Store(staleNow.UnixNano())
+	a.now = func() time.Time { return time.Unix(0, clock.Load()).UTC() }
+	a.commandPollDelayFn = func() time.Duration { return 20 * time.Millisecond }
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- a.loop(ctx) }()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for h.commandFetches() < 1 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if h.commandFetches() < 1 {
+		cancel()
+		<-done
+		t.Fatal("command poll did not run")
+	}
+	if p.startCount() != 0 {
+		cancel()
+		<-done
+		t.Fatalf("started before clock correction starts=%d log=%s", p.startCount(), buf.String())
+	}
+
+	clock.Store(correctedNow.UnixNano())
+
+	deadline = time.Now().Add(2 * time.Second)
+	for p.startCount() < 1 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	cancel()
+	<-done
+
+	if p.startCount() != 1 {
+		t.Fatalf("starts=%d want 1 after command poll re-tick log=%s", p.startCount(), buf.String())
+	}
+	if h.configFetches() != 0 || h.packageFetches() != 0 {
+		t.Fatalf("config=%d package=%d want quiet disk playback", h.configFetches(), h.packageFetches())
+	}
+}
+
 func openHoursConfig() hub.Config {
 	return hub.Config{
 		StationID: 1,

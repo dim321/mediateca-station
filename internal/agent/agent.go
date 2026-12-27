@@ -464,6 +464,7 @@ func (a *Agent) pollLoop(ctx context.Context) {
 			a.pollCommands(ctx)
 			a.maybeRetryMissingCache(ctx)
 			a.maybeNightCache(ctx)
+			a.notifyPoll()
 		}
 	}
 }
