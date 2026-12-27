@@ -984,6 +984,241 @@ func TestFlushPlayEventsDrainsQueue(t *testing.T) {
 	}
 }
 
+func TestDayCacheSkipsTomorrowMedia(t *testing.T) {
+	var todayHits, tomorrowHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/today.ts":
+			todayHits.Add(1)
+			_, _ = w.Write([]byte("ts-today"))
+		case "/tomorrow.ts":
+			tomorrowHits.Add(1)
+			_, _ = w.Write([]byte("ts-tomorrow"))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+	pkg := datedHorizonPackage(now)
+	writeDiskPackage(t, dir, pkg)
+	writeDiskConfig(t, dir, openHoursConfig())
+
+	cfg := testCfg(dir)
+	cfg.HubBaseURL = srv.URL
+	a, _ := newTestAgent(t, cfg, &fakeHub{cfg: openHoursConfig(), pkg: pkg}, &fakePlayer{})
+	a.now = func() time.Time { return now }
+
+	a.kickCache(context.Background())
+	waitCache(t, a)
+
+	if todayHits.Load() < 1 {
+		t.Fatal("day cache must download today's media")
+	}
+	if tomorrowHits.Load() != 0 {
+		t.Fatalf("day cache requested tomorrow media hits=%d", tomorrowHits.Load())
+	}
+	if !a.cache.Ready(1, "/today.ts") {
+		t.Fatal("today media not stored")
+	}
+	if a.cache.Ready(2, "/tomorrow.ts") {
+		t.Fatal("tomorrow media stored during day")
+	}
+}
+
+func TestNightCacheDownloadsTomorrowMedia(t *testing.T) {
+	var todayHits, tomorrowHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/today.ts":
+			todayHits.Add(1)
+			_, _ = w.Write([]byte("ts-today"))
+		case "/tomorrow.ts":
+			tomorrowHits.Add(1)
+			_, _ = w.Write([]byte("ts-tomorrow"))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 28, 19, 0, 0, 0, time.UTC)
+	pkg := datedHorizonPackage(now)
+	writeDiskPackage(t, dir, pkg)
+	writeDiskConfig(t, dir, openHoursConfig())
+
+	cfg := testCfg(dir)
+	cfg.HubBaseURL = srv.URL
+	a, _ := newTestAgent(t, cfg, &fakeHub{cfg: openHoursConfig(), pkg: pkg}, &fakePlayer{})
+	a.now = func() time.Time { return now }
+
+	a.maybeRetryMissingCache(context.Background())
+	waitCache(t, a)
+
+	if tomorrowHits.Load() < 1 {
+		t.Fatal("night cache must request tomorrow media")
+	}
+	if !a.cache.Ready(2, "/tomorrow.ts") {
+		t.Fatal("night cache did not store tomorrow media")
+	}
+	if todayHits.Load() < 1 {
+		t.Fatal("night cache must still download today's missing media")
+	}
+}
+
+func TestDayCacheKeepsTomorrowFile(t *testing.T) {
+	var tomorrowHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/today.ts":
+			_, _ = w.Write([]byte("ts-today"))
+		case "/tomorrow.ts":
+			tomorrowHits.Add(1)
+			_, _ = w.Write([]byte("ts-tomorrow"))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+	pkg := datedHorizonPackage(now)
+	writeDiskPackage(t, dir, pkg)
+	writeDiskConfig(t, dir, openHoursConfig())
+	seedMedia(t, dir, 2, "/tomorrow.ts")
+
+	cfg := testCfg(dir)
+	cfg.HubBaseURL = srv.URL
+	a, _ := newTestAgent(t, cfg, &fakeHub{cfg: openHoursConfig(), pkg: pkg}, &fakePlayer{})
+	a.now = func() time.Time { return now }
+
+	a.kickCache(context.Background())
+	waitCache(t, a)
+
+	if tomorrowHits.Load() != 0 {
+		t.Fatalf("day cache requested tomorrow media hits=%d", tomorrowHits.Load())
+	}
+	if !a.cache.Ready(2, "/tomorrow.ts") {
+		t.Fatal("day cache deleted tomorrow's already-cached file")
+	}
+	if !a.cache.Ready(1, "/today.ts") {
+		t.Fatal("today media not stored")
+	}
+}
+
+func TestDayPendingPromotesWhenTodayReady(t *testing.T) {
+	var tomorrowHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/today.ts":
+			_, _ = w.Write([]byte("ts-today"))
+		case "/tomorrow.ts":
+			tomorrowHits.Add(1)
+			_, _ = w.Write([]byte("ts-tomorrow"))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+	pkg := datedHorizonPackage(now)
+	writeDiskPending(t, dir, pkg)
+	writeDiskConfig(t, dir, openHoursConfig())
+
+	cfg := testCfg(dir)
+	cfg.HubBaseURL = srv.URL
+	a, _ := newTestAgent(t, cfg, &fakeHub{cfg: openHoursConfig(), pkg: pkg}, &fakePlayer{})
+	a.now = func() time.Time { return now }
+
+	a.kickCache(context.Background())
+	waitCache(t, a)
+
+	if tomorrowHits.Load() != 0 {
+		t.Fatalf("day cache requested tomorrow media hits=%d", tomorrowHits.Load())
+	}
+	if a.currentPending() != nil {
+		t.Fatal("pending package stayed pending while tomorrow clips were missing")
+	}
+	if a.currentPackage() == nil || a.currentPackage().HeaderETag != `"horizon"` {
+		t.Fatalf("daytime promote did not happen: %+v", a.currentPackage())
+	}
+	if !a.cache.Ready(1, "/today.ts") {
+		t.Fatal("today media not stored")
+	}
+}
+
+func TestOpenHoursMissingTomorrowDoesNotRetry(t *testing.T) {
+	var tomorrowHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/today.ts":
+			_, _ = w.Write([]byte("ts-today"))
+		case "/tomorrow.ts":
+			tomorrowHits.Add(1)
+			_, _ = w.Write([]byte("ts-tomorrow"))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+	pkg := datedHorizonPackage(now)
+	writeDiskPackage(t, dir, pkg)
+	writeDiskConfig(t, dir, openHoursConfig())
+	seedMedia(t, dir, 1, "/today.ts")
+
+	cfg := testCfg(dir)
+	cfg.HubBaseURL = srv.URL
+	a, _ := newTestAgent(t, cfg, &fakeHub{cfg: openHoursConfig(), pkg: pkg}, &fakePlayer{})
+	a.now = func() time.Time { return now }
+
+	a.maybeRetryMissingCache(context.Background())
+	waitCache(t, a)
+
+	if tomorrowHits.Load() != 0 {
+		t.Fatalf("open hours retry downloaded tomorrow media hits=%d", tomorrowHits.Load())
+	}
+	if a.packageHasMissingMedia() {
+		t.Fatal("tomorrow-only miss must not count as missing during the day")
+	}
+}
+
+func datedHorizonPackage(now time.Time) hub.Package {
+	todayStart := now.UTC().Format(time.RFC3339)
+	tomorrowStart := now.UTC().Add(24 * time.Hour).Format(time.RFC3339)
+	today := now.UTC().Format("2006-01-02")
+	tomorrow := now.UTC().Add(24 * time.Hour).Format("2006-01-02")
+	return hub.Package{
+		HeaderETag: `"horizon"`,
+		Entries: []hub.Entry{
+			{
+				ForDate:         today,
+				Position:        1,
+				StartsAt:        &todayStart,
+				DurationSeconds: 30,
+				ScreenIDs:       []int{7},
+				Media:           hub.Media{ID: 1, URL: "/today.ts", MimeType: "video/mp2t"},
+			},
+			{
+				ForDate:         tomorrow,
+				Position:        2,
+				StartsAt:        &tomorrowStart,
+				DurationSeconds: 30,
+				ScreenIDs:       []int{7},
+				Media:           hub.Media{ID: 2, URL: "/tomorrow.ts", MimeType: "video/mp2t"},
+			},
+		},
+	}
+}
+
 func waitCommandResults(t *testing.T, h *fakeHub, n int) []hub.CommandResult {
 	t.Helper()
 	deadline := time.Now().Add(2 * time.Second)
@@ -1022,6 +1257,20 @@ func gapHoursConfig() hub.Config {
 			"mon": {{Start: "09:00", End: "13:00"}, {Start: "14:00", End: "18:00"}},
 		},
 		Screens: []hub.Screen{{ID: 7, ADBSerial: "192.168.1.21:5555"}},
+	}
+}
+
+func writeDiskPending(t *testing.T, dir string, pkg hub.Package) {
+	t.Helper()
+	raw, err := json.Marshal(pkg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "package.pending.json"), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "package.pending.etagheader"), []byte(pkg.HeaderETag), 0o600); err != nil {
+		t.Fatal(err)
 	}
 }
 

@@ -536,6 +536,37 @@ func (a *Agent) maybeRetryMissingCache(ctx context.Context) {
 	}
 }
 
+func (a *Agent) nightNow() bool {
+	cfg := a.currentHubConfig()
+	if cfg == nil {
+		return false
+	}
+	return hours.NightStarted(cfg.TimeZone, cfg.OperatingHours, a.now())
+}
+
+func cacheLocation(tz string) *time.Location {
+	if tz == "" {
+		return time.UTC
+	}
+	loc, err := time.LoadLocation(tz)
+	if err != nil {
+		return time.UTC
+	}
+	return loc
+}
+
+func (a *Agent) cacheToday() string {
+	tz := ""
+	if cfg := a.currentHubConfig(); cfg != nil {
+		tz = cfg.TimeZone
+	}
+	return a.now().In(cacheLocation(tz)).Format("2006-01-02")
+}
+
+func (a *Agent) cacheDownloadItems(pkg *hub.Package) []cache.Item {
+	return mediaItemsForCache(pkg, a.cacheToday(), a.nightNow())
+}
+
 func (a *Agent) packageHasMissingMedia() bool {
 	if a.cache == nil {
 		return false
@@ -544,7 +575,7 @@ func (a *Agent) packageHasMissingMedia() bool {
 		if pkg == nil {
 			continue
 		}
-		for _, item := range mediaItemsOf(pkg) {
+		for _, item := range a.cacheDownloadItems(pkg) {
 			if !a.cache.Available(item.ID, item.URL) {
 				return true
 			}
@@ -821,19 +852,21 @@ func (a *Agent) runCachePass(ctx context.Context) {
 	if current == nil && pending == nil {
 		return
 	}
+	night := a.nightNow()
+	today := a.cacheToday()
 	keep := map[int]struct{}{}
 	var items []cache.Item
 	if current != nil {
 		for _, item := range mediaItemsOf(current) {
 			keep[item.ID] = struct{}{}
-			items = append(items, item)
 		}
+		items = append(items, mediaItemsForCache(current, today, night)...)
 	}
 	if pending != nil {
 		for _, item := range mediaItemsOf(pending) {
 			keep[item.ID] = struct{}{}
-			items = append(items, item)
 		}
+		items = append(items, mediaItemsForCache(pending, today, night)...)
 	}
 	if err := a.cache.ReconcileKeep(ctx, a.cfg.HubBaseURL, uniqueItems(items), keep); err != nil {
 		a.log.Error("cache", "err", err.Error())
@@ -1784,6 +1817,14 @@ func (a *Agent) mediaItems() []cache.Item {
 }
 
 func mediaItemsOf(pkg *hub.Package) []cache.Item {
+	return mediaItemsForCache(pkg, "", true)
+}
+
+// mediaItemsForCache is the download set for a cache pass. keep is built
+// separately from every complete media id. Night downloads every wanted
+// clip; otherwise only entries whose ForDate is today. A missing ForDate
+// counts as today so older single-day packages still download.
+func mediaItemsForCache(pkg *hub.Package, today string, night bool) []cache.Item {
 	if pkg == nil {
 		return nil
 	}
@@ -1792,6 +1833,9 @@ func mediaItemsOf(pkg *hub.Package) []cache.Item {
 	for _, raw := range pkg.Entries {
 		id, rawURL, mime := raw.Media.ID, raw.Media.URL, raw.Media.MimeType
 		if !raw.Media.Complete() {
+			continue
+		}
+		if !night && raw.ForDate != "" && raw.ForDate != today {
 			continue
 		}
 		if _, ok := seen[id]; !ok {
@@ -1824,7 +1868,7 @@ func (a *Agent) packageMediaReady(pkg hub.Package) bool {
 	if a.cache == nil {
 		return true
 	}
-	for _, item := range mediaItemsOf(&pkg) {
+	for _, item := range a.cacheDownloadItems(&pkg) {
 		if !a.cache.Available(item.ID, item.URL) {
 			return false
 		}
