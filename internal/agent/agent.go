@@ -509,6 +509,17 @@ func (a *Agent) syncPackage(ctx context.Context) {
 	a.poll(ctx)
 }
 
+func stationCommandOK(id string, finished time.Time) hub.CommandResult {
+	return hub.CommandResult{CommandID: id, OK: true, FinishedAt: finished.UTC()}
+}
+
+func stationCommandFail(id, msg string, finished time.Time) hub.CommandResult {
+	if msg == "" {
+		msg = "command failed"
+	}
+	return hub.CommandResult{CommandID: id, OK: false, Error: &msg, FinishedAt: finished.UTC()}
+}
+
 func (a *Agent) maybeRetryMissingCache(ctx context.Context) {
 	cfg := a.currentHubConfig()
 	if cfg == nil {
@@ -617,10 +628,19 @@ func (a *Agent) setReportPaused(paused bool) {
 }
 
 func (a *Agent) poll(ctx context.Context) {
+	_, _ = a.syncHubPackage(ctx)
+}
+
+// syncHubPackage fetches config then package. packageOK is true when the
+// package was accepted or the hub returned 304 after a v3 package was
+// already accepted. configStored is true only when FetchConfig and
+// storeConfig both succeeded. Cold start and poll keep treating a config
+// fetch error as non-fatal; sync_package still requires configStored.
+func (a *Agent) syncHubPackage(ctx context.Context) (configStored bool, packageOK bool) {
 	cfg, err := a.hub.FetchConfig(ctx)
 	if errors.Is(err, hub.ErrUnauthorized) {
 		a.pauseToken()
-		return
+		return false, false
 	}
 	var cfgOK *hub.Config
 	if err != nil {
@@ -631,12 +651,16 @@ func (a *Agent) poll(ctx context.Context) {
 	pkg, notMod, err := a.hub.FetchPackage(ctx, a.fetchETag())
 	if errors.Is(err, hub.ErrUnauthorized) {
 		a.pauseToken()
-		return
+		return false, false
 	}
 	if err != nil {
 		a.log.Error("hub package", "err", err.Error())
 		if cfgOK != nil {
-			_ = a.storeConfig(*cfgOK)
+			if storeErr := a.storeConfig(*cfgOK); storeErr == nil {
+				configStored = true
+			} else {
+				a.log.Error("store config", "err", storeErr.Error())
+			}
 		}
 		// Do not starve play-event drain notify or missing cache
 		// downloads for an already loaded package when FetchPackage fails.
@@ -644,10 +668,14 @@ func (a *Agent) poll(ctx context.Context) {
 		if a.currentPackage() != nil || a.currentPending() != nil {
 			a.kickCache(ctx)
 		}
-		return
+		return configStored, false
 	}
 	if cfgOK != nil {
-		_ = a.storeConfig(*cfgOK)
+		if storeErr := a.storeConfig(*cfgOK); storeErr == nil {
+			configStored = true
+		} else {
+			a.log.Error("store config", "err", storeErr.Error())
+		}
 	}
 	if notMod {
 		if !a.hasV3Source() {
@@ -656,7 +684,7 @@ func (a *Agent) poll(ctx context.Context) {
 			if a.currentPackage() != nil || a.currentPending() != nil {
 				a.kickCache(ctx)
 			}
-			return
+			return configStored, false
 		}
 		a.setReportPaused(false)
 		a.log.Info("poll", "result", "not_modified")
@@ -668,16 +696,17 @@ func (a *Agent) poll(ctx context.Context) {
 			a.kickCache(ctx)
 		}
 		a.afterPoll(ctx)
-		return
+		return configStored, true
 	}
 	if err := a.acceptPackage(pkg); err != nil {
 		a.log.Error("store package", "err", err.Error())
 		a.afterPoll(ctx)
-		return
+		return configStored, false
 	}
 	a.setReportPaused(false)
 	a.kickCache(ctx)
 	a.afterPoll(ctx)
+	return configStored, true
 }
 
 func (a *Agent) acceptPackage(pkg hub.Package) error {
@@ -851,7 +880,8 @@ func (a *Agent) runCommands(ctx context.Context, cmds []hub.Command) {
 			})
 			continue
 		}
-		if cmd.Type == "fetch_screens" {
+		switch cmd.Type {
+		case "fetch_screens":
 			res := commands.FetchScreens(cmd, a.leaseFile.Active, a.now())
 			if res.OK && res.Result != nil {
 				res.Result.Screens = a.keepAndroidTVs(ctx, res.Result.Screens)
@@ -859,6 +889,15 @@ func (a *Agent) runCommands(ctx context.Context, cmds []hub.Command) {
 				a.ensureVoxelOnScreens(ctx, res.Result.Screens)
 			}
 			results = append(results, res)
+			continue
+		case "report_telemetry":
+			results = append(results, a.runReportTelemetry(ctx, cmd))
+			continue
+		case "sync_package":
+			results = append(results, a.runSyncPackage(ctx, cmd))
+			continue
+		case "flush_play_events":
+			results = append(results, a.runFlushPlayEvents(ctx, cmd))
 			continue
 		}
 		results = append(results, exec.Run(ctx, cmd))
@@ -1067,17 +1106,47 @@ func (a *Agent) commandExecutor() commandRunner {
 	}
 }
 
-func (a *Agent) postTelemetry(ctx context.Context) {
+func (a *Agent) runReportTelemetry(ctx context.Context, cmd hub.Command) hub.CommandResult {
+	if err := a.postTelemetry(ctx); err != nil {
+		return stationCommandFail(cmd.ID, err.Error(), a.now())
+	}
+	return stationCommandOK(cmd.ID, a.now())
+}
+
+func (a *Agent) runSyncPackage(ctx context.Context, cmd hub.Command) hub.CommandResult {
+	configStored, packageOK := a.syncHubPackage(ctx)
+	if configStored && packageOK {
+		a.notifyPoll()
+		return stationCommandOK(cmd.ID, a.now())
+	}
+	return stationCommandFail(cmd.ID, "sync_package failed", a.now())
+}
+
+func (a *Agent) runFlushPlayEvents(ctx context.Context, cmd hub.Command) hub.CommandResult {
+	a.drain(ctx)
+	_, queued, err := a.queue.Peek()
+	if err != nil {
+		return stationCommandFail(cmd.ID, err.Error(), a.now())
+	}
+	if queued {
+		return stationCommandFail(cmd.ID, "play events remain", a.now())
+	}
+	return stationCommandOK(cmd.ID, a.now())
+}
+
+func (a *Agent) postTelemetry(ctx context.Context) error {
 	if a.isReportPaused() {
-		return
+		return errors.New("reporting paused")
 	}
 	tel := a.buildTelemetry(ctx)
 	if err := a.hub.PostTelemetry(ctx, tel); errors.Is(err, hub.ErrUnauthorized) {
 		a.pauseToken()
-		return
+		return err
 	} else if err != nil {
 		a.log.Error("hub telemetry", "err", err.Error())
+		return err
 	}
+	return nil
 }
 
 func (a *Agent) buildTelemetry(ctx context.Context) hub.Telemetry {

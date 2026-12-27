@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -12,6 +13,8 @@ import (
 	"time"
 
 	"mediateca-station/internal/hub"
+	"mediateca-station/internal/report"
+	"mediateca-station/internal/tv"
 )
 
 func TestCommandPollDelayStaysWithinJitter(t *testing.T) {
@@ -774,6 +777,187 @@ func TestCommandPollTimerReTicksPlaybackAfterClockCorrection(t *testing.T) {
 	if h.configFetches() != 0 || h.packageFetches() != 0 {
 		t.Fatalf("config=%d package=%d want quiet disk playback", h.configFetches(), h.packageFetches())
 	}
+}
+
+func TestReportTelemetryCommandPostsOnce(t *testing.T) {
+	dir := t.TempDir()
+	h := &fakeHub{
+		cfg: openHoursConfig(),
+		pkg: pkgAt(time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC), 19, []int{7}),
+		commands: []hub.Command{{
+			ID: "cmd_tele", Type: "report_telemetry", ScreenAbsent: true, IssuedAt: "2026-12-28T10:00:00Z",
+		}},
+	}
+	exec := &fakeCmdExec{}
+	a, _ := newTestAgent(t, testCfg(dir), h, &fakePlayer{})
+	a.cmdExec = exec
+	a.reachableFn = func(context.Context, string) bool { return false }
+	a.tvStatusFn = func(context.Context, string) (tv.Status, error) {
+		return tv.Status{}, errors.New("offline")
+	}
+
+	a.pollCommands(context.Background())
+	posted := waitCommandResults(t, h, 1)
+
+	if h.telemetryPosts() != 1 {
+		t.Fatalf("PostTelemetry=%d want 1", h.telemetryPosts())
+	}
+	if len(posted) != 1 || posted[0].CommandID != "cmd_tele" || !posted[0].OK {
+		t.Fatalf("results %+v", posted)
+	}
+	if posted[0].FinishedAt.IsZero() {
+		t.Fatal("FinishedAt not set")
+	}
+	exec.mu.Lock()
+	runs := append([]hub.Command(nil), exec.runs...)
+	exec.mu.Unlock()
+	if len(runs) != 0 {
+		t.Fatalf("screen executor ran %+v", runs)
+	}
+}
+
+func TestSyncPackageCommandFetchesConfigAndPackage(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+	seedReady(t, dir, 19, "/clip.ts")
+	writeDiskPackage(t, dir, pkgAt(now, 19, []int{7}))
+	writeDiskConfig(t, dir, openHoursConfig())
+
+	h := &fakeHub{
+		cfg: openHoursConfig(),
+		pkg: pkgAt(now, 19, []int{7}),
+		commands: []hub.Command{{
+			ID: "cmd_sync", Type: "sync_package", ScreenAbsent: true, IssuedAt: "2026-12-28T10:00:00Z",
+		}},
+	}
+	exec := &fakeCmdExec{}
+	a, _ := newTestAgent(t, testCfg(dir), h, &fakePlayer{})
+	a.cmdExec = exec
+	beforeCfg := h.configFetches()
+	beforePkg := h.packageFetches()
+
+	a.pollCommands(context.Background())
+	posted := waitCommandResults(t, h, 1)
+
+	if h.configFetches() <= beforeCfg {
+		t.Fatalf("FetchConfig=%d want increase from %d", h.configFetches(), beforeCfg)
+	}
+	if h.packageFetches() <= beforePkg {
+		t.Fatalf("FetchPackage=%d want increase from %d", h.packageFetches(), beforePkg)
+	}
+	if len(posted) != 1 || posted[0].CommandID != "cmd_sync" || !posted[0].OK {
+		t.Fatalf("results %+v", posted)
+	}
+	if posted[0].FinishedAt.IsZero() {
+		t.Fatal("FinishedAt not set")
+	}
+	if a.currentPackage() == nil && a.currentPending() == nil {
+		t.Fatal("sync_package did not accept a package")
+	}
+	exec.mu.Lock()
+	runs := append([]hub.Command(nil), exec.runs...)
+	exec.mu.Unlock()
+	if len(runs) != 0 {
+		t.Fatalf("screen executor ran %+v", runs)
+	}
+}
+
+func TestSyncPackageCommandFailedFetchKeepsPreviousPackage(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+	prev := pkgAt(now, 19, []int{7})
+	seedReady(t, dir, 19, "/clip.ts")
+	writeDiskPackage(t, dir, prev)
+	writeDiskConfig(t, dir, openHoursConfig())
+
+	h := &fakeHub{
+		cfg:    openHoursConfig(),
+		pkgErr: errors.New("hub package timeout"),
+		commands: []hub.Command{{
+			ID: "cmd_sync_fail", Type: "sync_package", ScreenAbsent: true, IssuedAt: "2026-12-28T10:00:00Z",
+		}},
+	}
+	a, _ := newTestAgent(t, testCfg(dir), h, &fakePlayer{})
+
+	a.pollCommands(context.Background())
+	posted := waitCommandResults(t, h, 1)
+
+	if h.packageFetches() < 1 {
+		t.Fatalf("FetchPackage=%d want failed fetch attempt", h.packageFetches())
+	}
+	if len(posted) != 1 || posted[0].CommandID != "cmd_sync_fail" || posted[0].OK {
+		t.Fatalf("results %+v", posted)
+	}
+	if posted[0].Error == nil || *posted[0].Error == "" {
+		t.Fatalf("failed sync_package missing error: %+v", posted[0])
+	}
+	if posted[0].FinishedAt.IsZero() {
+		t.Fatal("FinishedAt not set")
+	}
+	got := a.currentPackage()
+	if got == nil || got.HeaderETag != prev.HeaderETag || len(got.Entries) != 1 || got.Entries[0].Media.ID != 19 {
+		t.Fatalf("previous package replaced: %+v", got)
+	}
+}
+
+func TestFlushPlayEventsDrainsQueue(t *testing.T) {
+	dir := t.TempDir()
+	h := &fakeHub{
+		post: 201,
+		commands: []hub.Command{{
+			ID: "cmd_flush", Type: "flush_play_events", ScreenAbsent: true, IssuedAt: "2026-12-28T10:00:00Z",
+		}},
+	}
+	exec := &fakeCmdExec{}
+	a, _ := newTestAgent(t, testCfg(dir), h, &fakePlayer{})
+	a.cmdExec = exec
+	ev := report.Event{ScreenID: 7, MediaAssetID: 19, StartedAt: time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)}
+	if err := a.queue.Enqueue(ev, "7:19:2026-12-28T10:00:00Z"); err != nil {
+		t.Fatal(err)
+	}
+
+	a.pollCommands(context.Background())
+	posted := waitCommandResults(t, h, 1)
+
+	_, media := h.playPosts()
+	if len(media) != 1 || media[0] != 19 {
+		t.Fatalf("PostPlayEvent media=%v want [19]", media)
+	}
+	_, queued, err := a.queue.Peek()
+	if err != nil || queued {
+		t.Fatalf("queue leftover ok=%v err=%v", queued, err)
+	}
+	if len(posted) != 1 || posted[0].CommandID != "cmd_flush" || !posted[0].OK {
+		t.Fatalf("results %+v", posted)
+	}
+	if posted[0].FinishedAt.IsZero() {
+		t.Fatal("FinishedAt not set")
+	}
+	exec.mu.Lock()
+	runs := append([]hub.Command(nil), exec.runs...)
+	exec.mu.Unlock()
+	if len(runs) != 0 {
+		t.Fatalf("screen executor ran %+v", runs)
+	}
+}
+
+func waitCommandResults(t *testing.T, h *fakeHub, n int) []hub.CommandResult {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		h.mu.Lock()
+		got := append([]hub.CommandResult(nil), h.commandResults...)
+		h.mu.Unlock()
+		if len(got) >= n {
+			return got
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	h.mu.Lock()
+	got := append([]hub.CommandResult(nil), h.commandResults...)
+	h.mu.Unlock()
+	t.Fatalf("command results=%d want %d: %+v", len(got), n, got)
+	return nil
 }
 
 func openHoursConfig() hub.Config {
