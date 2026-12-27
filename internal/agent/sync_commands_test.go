@@ -104,11 +104,203 @@ func TestColdStartFetchesPackageOnceWhenDiskEmpty(t *testing.T) {
 	if h.packageFetches() != 1 {
 		t.Fatalf("FetchPackage=%d want 1 cold start", h.packageFetches())
 	}
-	if h.commandFetches() < 1 {
-		t.Fatalf("FetchCommands=%d want >= 1", h.commandFetches())
+	if h.commandFetches() != 1 {
+		t.Fatalf("FetchCommands=%d want 1 cold start", h.commandFetches())
 	}
 	if a.currentPackage() == nil && a.currentPending() == nil {
 		t.Fatal("cold start did not accept a package")
+	}
+}
+
+func TestColdStart401DoesNotFetchCommands(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+	h := &fakeHub{
+		cfgErr: hub.ErrUnauthorized,
+		pkg:    pkgAt(now, 19, []int{7}),
+	}
+	cfg := testCfg(dir)
+	a, _ := newTestAgent(t, cfg, h, &fakePlayer{})
+	a.now = func() time.Time { return now }
+	a.commandPollDelayFn = func() time.Duration { return 20 * time.Millisecond }
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- a.loop(ctx) }()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for !a.isReportPaused() && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(80 * time.Millisecond)
+	cancel()
+	<-done
+
+	if !a.isReportPaused() {
+		t.Fatal("cold start 401 did not pause reporting")
+	}
+	if h.commandFetches() != 0 {
+		t.Fatalf("FetchCommands=%d want 0 after cold-start 401", h.commandFetches())
+	}
+	if h.packageFetches() != 0 {
+		t.Fatalf("FetchPackage=%d want 0 after config 401", h.packageFetches())
+	}
+}
+
+func TestCommandPollTimerHitsOnlyCommands(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+	seedReady(t, dir, 19, "/clip.ts")
+	pkg := pkgAt(now, 19, []int{7})
+	writeDiskPackage(t, dir, pkg)
+	writeDiskConfig(t, dir, openHoursConfig())
+
+	h := &fakeHub{
+		cfg:  openHoursConfig(),
+		pkg:  pkg,
+		post: 201,
+	}
+	cfg := testCfg(dir)
+	a, _ := newTestAgent(t, cfg, h, &fakePlayer{})
+	a.now = func() time.Time { return now }
+	a.commandPollDelayFn = func() time.Duration { return 20 * time.Millisecond }
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- a.loop(ctx) }()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for h.commandFetches() < 3 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	<-done
+
+	if h.commandFetches() < 3 {
+		t.Fatalf("FetchCommands=%d want >= 3 timer ticks", h.commandFetches())
+	}
+	if h.configFetches() != 0 {
+		t.Fatalf("FetchConfig=%d want 0", h.configFetches())
+	}
+	if h.packageFetches() != 0 {
+		t.Fatalf("FetchPackage=%d want 0", h.packageFetches())
+	}
+	if h.telemetryPosts() != 0 {
+		t.Fatalf("PostTelemetry=%d want 0", h.telemetryPosts())
+	}
+	_, media := h.playPosts()
+	if len(media) != 0 {
+		t.Fatalf("PostPlayEvent=%v want 0", media)
+	}
+}
+
+func TestCommandPollTimerStopsAfter401(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+	seedReady(t, dir, 19, "/clip.ts")
+	pkg := pkgAt(now, 19, []int{7})
+	writeDiskPackage(t, dir, pkg)
+	writeDiskConfig(t, dir, openHoursConfig())
+
+	h := &fakeHub{
+		cfg:         openHoursConfig(),
+		pkg:         pkg,
+		post:        201,
+		fetchCmdErr: hub.ErrUnauthorized,
+	}
+	cfg := testCfg(dir)
+	a, _ := newTestAgent(t, cfg, h, &fakePlayer{})
+	a.now = func() time.Time { return now }
+	a.commandPollDelayFn = func() time.Duration { return 20 * time.Millisecond }
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- a.loop(ctx) }()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for !a.isReportPaused() && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !a.isReportPaused() {
+		cancel()
+		<-done
+		t.Fatal("commands 401 did not pause reporting")
+	}
+	after401 := h.commandFetches()
+	time.Sleep(80 * time.Millisecond)
+	cancel()
+	<-done
+
+	if after401 != 1 {
+		t.Fatalf("FetchCommands=%d want 1 before later ticks", after401)
+	}
+	if h.commandFetches() != after401 {
+		t.Fatalf("FetchCommands=%d want %d after 401 ticks", h.commandFetches(), after401)
+	}
+}
+
+func TestNightPollLoopKicksCache(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/clip.ts" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		hits.Add(1)
+		_, _ = w.Write([]byte("ts-night-loop"))
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 28, 19, 0, 0, 0, time.UTC)
+	seedReady(t, dir, 19, "/clip.ts")
+	pkg := pkgAt(now.Add(-9*time.Hour), 19, []int{7})
+	writeDiskPackage(t, dir, pkg)
+	nightCfg := openHoursConfig()
+	writeDiskConfig(t, dir, nightCfg)
+
+	h := &fakeHub{cfg: nightCfg, pkg: pkg, post: 201}
+	cfg := testCfg(dir)
+	cfg.HubBaseURL = srv.URL
+	a, _ := newTestAgent(t, cfg, h, &fakePlayer{})
+	a.now = func() time.Time { return now }
+	a.commandPollDelayFn = func() time.Duration { return 20 * time.Millisecond }
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- a.loop(ctx) }()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for h.commandFetches() == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	waitCache(t, a)
+	if err := os.Remove(filepath.Join(dir, "media", "19")); err != nil {
+		cancel()
+		<-done
+		t.Fatal(err)
+	}
+
+	deadline = time.Now().Add(2 * time.Second)
+	for hits.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	waitCache(t, a)
+	cancel()
+	<-done
+
+	if hits.Load() < 1 {
+		t.Fatal("night poll loop must kick cache for missing media")
+	}
+	if !a.cache.Ready(19, "/clip.ts") {
+		t.Fatal("night poll loop did not restore missing media")
+	}
+	if h.configFetches() != 0 || h.packageFetches() != 0 {
+		t.Fatalf("config=%d package=%d want quiet night command poll", h.configFetches(), h.packageFetches())
 	}
 }
 

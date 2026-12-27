@@ -63,34 +63,35 @@ type Air interface {
 }
 
 type Agent struct {
-	cfg               config.File
-	hub               Hub
-	player            Player
-	air               Air
-	voxel             *voxel.Manager
-	cache             *cache.Cache
-	queue             *report.Queue
-	log               *slog.Logger
-	now               func() time.Time
-	http              *http.Server
-	hubCfg            *hub.Config
-	hubRaw            []byte
-	pkg               *hub.Package
-	etag              string
-	v3Accepted        bool
-	pending           *hub.Package
-	pendingETag       string
-	onScreen          map[int]schedule.Key
-	onScreenMu        sync.RWMutex
-	lastStart         map[int]time.Time
-	lastStartMu       sync.RWMutex
-	logged            map[string]struct{}
-	reportPaused      bool
-	telemetryInterval time.Duration
-	healthWatcher     *health.Watcher
-	cmdExec           commandRunner
-	leaseFile         leases.File
-	startedAt         time.Time
+	cfg                config.File
+	hub                Hub
+	player             Player
+	air                Air
+	voxel              *voxel.Manager
+	cache              *cache.Cache
+	queue              *report.Queue
+	log                *slog.Logger
+	now                func() time.Time
+	commandPollDelayFn func() time.Duration
+	http               *http.Server
+	hubCfg             *hub.Config
+	hubRaw             []byte
+	pkg                *hub.Package
+	etag               string
+	v3Accepted         bool
+	pending            *hub.Package
+	pendingETag        string
+	onScreen           map[int]schedule.Key
+	onScreenMu         sync.RWMutex
+	lastStart          map[int]time.Time
+	lastStartMu        sync.RWMutex
+	logged             map[string]struct{}
+	reportPaused       bool
+	telemetryInterval  time.Duration
+	healthWatcher      *health.Watcher
+	cmdExec            commandRunner
+	leaseFile          leases.File
+	startedAt          time.Time
 	// ensureDiscoveredTV installs Voxel APK on a TV found by fetch_screens (ip without :port).
 	// Nil uses adb against ip:5555. Failures are logged; they do not fail discovery.
 	ensureDiscoveredTV func(ctx context.Context, ip, apk string) error
@@ -430,12 +431,21 @@ func commandPollDelay() time.Duration {
 	return 60*time.Second + jitter
 }
 
+func (a *Agent) nextCommandPollDelay() time.Duration {
+	if a.commandPollDelayFn != nil {
+		return a.commandPollDelayFn()
+	}
+	return commandPollDelay()
+}
+
 func (a *Agent) pollLoop(ctx context.Context) {
 	a.coldStartIfNeeded(ctx)
-	a.pollCommands(ctx)
+	if !a.isReportPaused() {
+		a.pollCommands(ctx)
+	}
 	a.notifyPoll()
 	for {
-		timer := time.NewTimer(commandPollDelay())
+		timer := time.NewTimer(a.nextCommandPollDelay())
 		select {
 		case <-ctx.Done():
 			timer.Stop()
@@ -567,8 +577,8 @@ func (a *Agent) poll(ctx context.Context) {
 		if cfgOK != nil {
 			_ = a.storeConfig(*cfgOK)
 		}
-		// Do not starve remote commands, play-event draining, or missing
-		// cache downloads for an already loaded package when FetchPackage fails.
+		// Do not starve play-event drain notify or missing cache
+		// downloads for an already loaded package when FetchPackage fails.
 		a.afterPoll(ctx)
 		if a.currentPackage() != nil || a.currentPending() != nil {
 			a.kickCache(ctx)
@@ -741,10 +751,7 @@ func (a *Agent) notifyCache() {
 	}
 }
 
-func (a *Agent) afterPoll(ctx context.Context) {
-	if !a.isReportPaused() {
-		a.pollCommands(ctx)
-	}
+func (a *Agent) afterPoll(context.Context) {
 	a.notifyDrain()
 }
 

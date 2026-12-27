@@ -1382,9 +1382,7 @@ func TestPollPackageErrorReconcilesExistingPackageAndRunsAfterPoll(t *testing.T)
 			ID: "cmd_err_1", ScreenID: 7, Type: "restart_stream", IssuedAt: "2026-12-18T05:00:00Z",
 		}},
 	}
-	exec := &fakeCmdExec{}
 	a, _ := newTestAgent(t, cfg, h, &fakePlayer{})
-	a.cmdExec = exec
 
 	ev := report.Event{ScreenID: 7, MediaAssetID: 105, StartedAt: start}
 	if err := a.queue.Enqueue(ev, "7:105:2026-12-18T05:00:00Z"); err != nil {
@@ -1404,31 +1402,8 @@ func TestPollPackageErrorReconcilesExistingPackageAndRunsAfterPoll(t *testing.T)
 	if len(h.posts) != 1 || h.posts[0] != 201 {
 		t.Fatalf("play event drain did not run on FetchPackage error: posts=%v", h.posts)
 	}
-
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		exec.mu.Lock()
-		runs := len(exec.runs)
-		exec.mu.Unlock()
-		h.mu.Lock()
-		results := len(h.commandResults)
-		h.mu.Unlock()
-		if runs == 1 && results == 1 {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	exec.mu.Lock()
-	runs := append([]hub.Command(nil), exec.runs...)
-	exec.mu.Unlock()
-	h.mu.Lock()
-	posted := append([]hub.CommandResult(nil), h.commandResults...)
-	h.mu.Unlock()
-	if len(runs) != 1 || runs[0].ID != "cmd_err_1" {
-		t.Fatalf("commands did not run on FetchPackage error: runs=%+v", runs)
-	}
-	if len(posted) != 1 || !posted[0].OK {
-		t.Fatalf("command results=%+v", posted)
+	if h.commandFetches() != 0 {
+		t.Fatalf("poll fetched commands=%d; command poll belongs to pollLoop", h.commandFetches())
 	}
 }
 
@@ -1442,9 +1417,7 @@ func TestPollPackageErrorWithoutPackageRunsAfterPollAndKeepsMedia(t *testing.T) 
 			ID: "cmd_nopkg", ScreenID: 7, Type: "wake", IssuedAt: "2026-12-18T05:00:00Z",
 		}},
 	}
-	exec := &fakeCmdExec{}
 	a, _ := newTestAgent(t, testCfg(dir), h, &fakePlayer{})
-	a.cmdExec = exec
 	ev := report.Event{ScreenID: 7, MediaAssetID: 19, StartedAt: time.Now().UTC()}
 	if err := a.queue.Enqueue(ev, "7:19:2026-12-18T05:00:00Z"); err != nil {
 		t.Fatal(err)
@@ -1459,21 +1432,8 @@ func TestPollPackageErrorWithoutPackageRunsAfterPollAndKeepsMedia(t *testing.T) 
 	if len(h.posts) != 1 || h.posts[0] != 201 {
 		t.Fatalf("drain did not run: posts=%v", h.posts)
 	}
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		h.mu.Lock()
-		n := len(h.commandResults)
-		h.mu.Unlock()
-		if n == 1 {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	h.mu.Lock()
-	posted := len(h.commandResults)
-	h.mu.Unlock()
-	if posted != 1 {
-		t.Fatalf("commands did not run without package: posted=%d", posted)
+	if h.commandFetches() != 0 {
+		t.Fatalf("poll fetched commands=%d; command poll belongs to pollLoop", h.commandFetches())
 	}
 }
 
@@ -1861,7 +1821,7 @@ func TestPollRunsCommandsAndPostsResults(t *testing.T) {
 	exec := &fakeCmdExec{}
 	a, _ := newTestAgent(t, testCfg(dir), h, &fakePlayer{})
 	a.cmdExec = exec
-	a.poll(context.Background())
+	a.pollCommands(context.Background())
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		exec.mu.Lock()
@@ -2128,13 +2088,13 @@ func TestFetchScreensRetryDoesNotBlockPlayEvents(t *testing.T) {
 	}
 	done := make(chan struct{})
 	go func() {
-		a.poll(context.Background())
+		a.pollCommands(context.Background())
 		close(done)
 	}()
 	select {
 	case <-done:
 	case <-time.After(2 * time.Second):
-		t.Fatal("poll blocked on command_results")
+		t.Fatal("pollCommands blocked on command_results")
 	}
 	a.drain(context.Background())
 	if len(h.posts) != 1 || h.posts[0] != 201 {
@@ -2183,7 +2143,7 @@ func TestPollCommands401PausesReporting(t *testing.T) {
 	if err := a.queue.Enqueue(ev, "7:19:2026-09-02T02:00:00Z"); err != nil {
 		t.Fatal(err)
 	}
-	a.poll(context.Background())
+	a.pollCommands(context.Background())
 	if !a.reportPaused {
 		t.Fatal("expected paused")
 	}
