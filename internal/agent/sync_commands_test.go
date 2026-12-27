@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1188,6 +1189,431 @@ func TestOpenHoursMissingTomorrowDoesNotRetry(t *testing.T) {
 	}
 	if a.packageHasMissingMedia() {
 		t.Fatal("tomorrow-only miss must not count as missing during the day")
+	}
+}
+
+func TestHeldCommandRunsOnceAcrossPolls(t *testing.T) {
+	dir := t.TempDir()
+	hold := make(chan struct{})
+	started := make(chan struct{}, 1)
+	h := &fakeHub{
+		commands: []hub.Command{{
+			ID: "cmd_held", ScreenID: 7, Type: "restart_stream", IssuedAt: "2026-12-28T10:00:00Z",
+		}},
+	}
+	exec := &fakeCmdExec{hold: hold, start: started}
+	a, _ := newTestAgent(t, testCfg(dir), h, &fakePlayer{})
+	a.cmdExec = exec
+
+	a.pollCommands(context.Background())
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		close(hold)
+		t.Fatal("held command did not start")
+	}
+
+	a.pollCommands(context.Background())
+	time.Sleep(50 * time.Millisecond)
+	close(hold)
+	posted := waitCommandResults(t, h, 1)
+
+	exec.mu.Lock()
+	runs := append([]hub.Command(nil), exec.runs...)
+	exec.mu.Unlock()
+	if len(runs) != 1 || runs[0].ID != "cmd_held" {
+		t.Fatalf("runs %+v want the held command once", runs)
+	}
+	if len(posted) != 1 || posted[0].CommandID != "cmd_held" || !posted[0].OK {
+		t.Fatalf("results %+v", posted)
+	}
+}
+
+func TestCacheTodayUsesAsiaKrasnoyarsk(t *testing.T) {
+	dir := t.TempDir()
+	cfg := openHoursConfig()
+	cfg.TimeZone = "Asia/Krasnoyarsk"
+	writeDiskConfig(t, dir, cfg)
+	a, _ := newTestAgent(t, testCfg(dir), &fakeHub{cfg: cfg}, &fakePlayer{})
+	// 18:00 UTC on 28 Dec is 01:00 on 29 Dec in Asia/Krasnoyarsk.
+	a.now = func() time.Time { return time.Date(2026, 12, 28, 18, 0, 0, 0, time.UTC) }
+	if got := a.cacheToday(); got != "2026-12-29" {
+		t.Fatalf("cacheToday=%q want 2026-12-29", got)
+	}
+}
+
+func TestCacheTodayInvalidZoneIsNotUTC(t *testing.T) {
+	dir := t.TempDir()
+	cfg := openHoursConfig()
+	cfg.TimeZone = "Krasnoyarsk"
+	writeDiskConfig(t, dir, cfg)
+	a, buf := newTestAgent(t, testCfg(dir), &fakeHub{cfg: cfg}, &fakePlayer{})
+	now := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+	a.now = func() time.Time { return now }
+	if got := a.cacheToday(); got == "2026-12-28" {
+		t.Fatal("invalid zone must not fall back to the UTC date")
+	}
+	if a.nightNow() {
+		t.Fatal("invalid zone must not count as night")
+	}
+	if !strings.Contains(buf.String(), "Krasnoyarsk") {
+		t.Fatalf("bad zone was not logged: %s", buf.String())
+	}
+}
+
+func TestLivePackageCommitsStagedReplacement(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(r.URL.Path))
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 28, 19, 0, 0, 0, time.UTC)
+	todayStart := now.Add(-9 * time.Hour).UTC().Format(time.RFC3339)
+	laterStart := now.Add(15 * time.Hour).UTC().Format(time.RFC3339)
+	pkg := hub.Package{
+		HeaderETag: `"live-staged"`,
+		Entries: []hub.Entry{
+			{
+				ForDate:         "2026-12-28",
+				Position:        1,
+				StartsAt:        &todayStart,
+				DurationSeconds: 30,
+				ScreenIDs:       []int{7},
+				Media:           hub.Media{ID: 19, URL: "/today.ts", MimeType: "video/mp2t"},
+			},
+			{
+				ForDate:         "2026-12-29",
+				Position:        2,
+				StartsAt:        &laterStart,
+				DurationSeconds: 30,
+				ScreenIDs:       []int{7},
+				Media:           hub.Media{ID: 19, URL: "/later.ts", MimeType: "video/mp2t"},
+			},
+		},
+	}
+	writeDiskPackage(t, dir, pkg)
+	writeDiskConfig(t, dir, openHoursConfig())
+	seedMedia(t, dir, 19, "/today.ts")
+
+	cfg := testCfg(dir)
+	cfg.HubBaseURL = srv.URL
+	a, _ := newTestAgent(t, cfg, &fakeHub{cfg: openHoursConfig(), pkg: pkg}, &fakePlayer{})
+	a.now = func() time.Time { return now }
+
+	a.kickCache(context.Background())
+	waitCache(t, a)
+
+	if a.currentPending() != nil {
+		t.Fatal("live package must stay current")
+	}
+	if !a.cache.Ready(19, "/later.ts") {
+		t.Fatal("staged later clip was not published for the live package")
+	}
+	body, err := os.ReadFile(filepath.Join(dir, "media", "19"))
+	if err != nil || string(body) != "/later.ts" {
+		t.Fatalf("live body %q err %v", body, err)
+	}
+}
+
+func TestShutdownReturnsWhileCommandCacheDownloadHeld(t *testing.T) {
+	started := make(chan struct{}, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		select {
+		case <-r.Context().Done():
+		case <-time.After(30 * time.Second):
+		}
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+	seedReady(t, dir, 19, "/clip.ts")
+	writeDiskPackage(t, dir, pkgAt(now, 19, []int{7}))
+	writeDiskConfig(t, dir, openHoursConfig())
+
+	next := pkgAt(now, 52, []int{7})
+	next.HeaderETag = `"held-cache"`
+	next.Entries[0].Media.URL = "/held.ts"
+	h := &fakeHub{
+		cfg: openHoursConfig(),
+		pkg: next,
+		commands: []hub.Command{{
+			ID: "cmd_sync_hold", Type: "sync_package", ScreenAbsent: true, IssuedAt: "2026-12-28T10:00:00Z",
+		}},
+	}
+	cfg := testCfg(dir)
+	cfg.HubBaseURL = srv.URL
+	a, _ := newTestAgent(t, cfg, h, &fakePlayer{})
+	a.now = func() time.Time { return now }
+	a.commandPollDelayFn = func() time.Duration { return time.Hour }
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- a.loop(ctx) }()
+
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		cancel()
+		t.Fatal("command-started cache download did not start")
+	}
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("shutdown waited on a held command-started cache download")
+	}
+}
+
+func TestNightCacheSkipsLaterDownloadAfterNightEnds(t *testing.T) {
+	var todayHits, laterHits atomic.Int32
+	releaseToday := make(chan struct{})
+	todayStarted := make(chan struct{}, 2)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/today-a.ts", "/today-b.ts":
+			todayHits.Add(1)
+			select {
+			case todayStarted <- struct{}{}:
+			default:
+			}
+			select {
+			case <-releaseToday:
+			case <-r.Context().Done():
+				return
+			}
+			_, _ = w.Write([]byte(r.URL.Path))
+		case "/later.ts":
+			laterHits.Add(1)
+			_, _ = w.Write([]byte("later"))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	night := time.Date(2026, 12, 28, 19, 0, 0, 0, time.UTC)
+	morning := time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC)
+	todayStart := night.Add(-9 * time.Hour).UTC().Format(time.RFC3339)
+	todayStartB := night.Add(-8 * time.Hour).UTC().Format(time.RFC3339)
+	laterStart := night.Add(15 * time.Hour).UTC().Format(time.RFC3339)
+	pkg := hub.Package{
+		HeaderETag: `"night-end"`,
+		Entries: []hub.Entry{
+			{
+				ForDate:         "2026-12-28",
+				Position:        1,
+				StartsAt:        &todayStart,
+				DurationSeconds: 30,
+				ScreenIDs:       []int{7},
+				Media:           hub.Media{ID: 1, URL: "/today-a.ts", MimeType: "video/mp2t"},
+			},
+			{
+				ForDate:         "2026-12-28",
+				Position:        2,
+				StartsAt:        &todayStartB,
+				DurationSeconds: 30,
+				ScreenIDs:       []int{7},
+				Media:           hub.Media{ID: 2, URL: "/today-b.ts", MimeType: "video/mp2t"},
+			},
+			{
+				ForDate:         "2026-12-29",
+				Position:        3,
+				StartsAt:        &laterStart,
+				DurationSeconds: 30,
+				ScreenIDs:       []int{7},
+				Media:           hub.Media{ID: 3, URL: "/later.ts", MimeType: "video/mp2t"},
+			},
+		},
+	}
+	writeDiskPackage(t, dir, pkg)
+	hoursCfg := openHoursConfig()
+	hoursCfg.OperatingHours["tue"] = []hub.HoursWindow{{Start: "09:00", End: "18:00"}}
+	writeDiskConfig(t, dir, hoursCfg)
+
+	cfg := testCfg(dir)
+	cfg.HubBaseURL = srv.URL
+	a, _ := newTestAgent(t, cfg, &fakeHub{cfg: hoursCfg, pkg: pkg}, &fakePlayer{})
+	var clock atomic.Int64
+	clock.Store(night.UnixNano())
+	a.now = func() time.Time { return time.Unix(0, clock.Load()).UTC() }
+
+	a.kickCache(context.Background())
+	deadline := time.Now().Add(2 * time.Second)
+	for todayHits.Load() < 2 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if todayHits.Load() < 2 {
+		close(releaseToday)
+		t.Fatal("night cache did not start both today downloads")
+	}
+	if laterHits.Load() != 0 {
+		close(releaseToday)
+		t.Fatal("later download started while today slots were held")
+	}
+
+	clock.Store(morning.UnixNano())
+	close(releaseToday)
+	waitCache(t, a)
+
+	if laterHits.Load() != 0 {
+		t.Fatalf("later-horizon download started after night ended hits=%d", laterHits.Load())
+	}
+	if !a.cache.Ready(1, "/today-a.ts") || !a.cache.Ready(2, "/today-b.ts") {
+		t.Fatal("today downloads must finish after night ends")
+	}
+}
+
+func TestColdStartDoesNotStorePackageWhenConfigFails(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+	h := &fakeHub{
+		cfgErr: errors.New("hub config timeout"),
+		pkg:    pkgAt(now, 19, []int{7}),
+	}
+	a, _ := newTestAgent(t, testCfg(dir), h, &fakePlayer{})
+	a.now = func() time.Time { return now }
+
+	a.coldStartIfNeeded(context.Background())
+	waitCache(t, a)
+
+	if h.packageFetches() != 0 && a.currentPackage() == nil && a.currentPending() == nil {
+		// Package fetch may be skipped once config is required.
+	}
+	if a.currentPackage() != nil || a.currentPending() != nil {
+		t.Fatal("cold start stored a package without stored config")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "package.json")); err == nil {
+		t.Fatal("package.json written without stored config")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "package.pending.json")); err == nil {
+		t.Fatal("pending package written without stored config")
+	}
+
+	restarted, _ := newTestAgent(t, testCfg(dir), h, &fakePlayer{})
+	if restarted.currentPackage() != nil || restarted.currentPending() != nil {
+		t.Fatal("restart loaded a package that cold start should not have stored")
+	}
+}
+
+func TestPendingPromotesWhenTodayReadyNextDay(t *testing.T) {
+	var laterHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/today.ts":
+			_, _ = w.Write([]byte("today"))
+		case "/later.ts":
+			laterHits.Add(1)
+			_, _ = w.Write([]byte("later"))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC)
+	todayStart := now.UTC().Format(time.RFC3339)
+	laterStart := now.Add(24 * time.Hour).UTC().Format(time.RFC3339)
+	pkg := hub.Package{
+		HeaderETag: `"pending-next-day"`,
+		Entries: []hub.Entry{
+			{
+				ForDate:         "2026-12-29",
+				Position:        1,
+				StartsAt:        &todayStart,
+				DurationSeconds: 30,
+				ScreenIDs:       []int{7},
+				Media:           hub.Media{ID: 1, URL: "/today.ts", MimeType: "video/mp2t"},
+			},
+			{
+				ForDate:         "2026-12-30",
+				Position:        2,
+				StartsAt:        &laterStart,
+				DurationSeconds: 30,
+				ScreenIDs:       []int{7},
+				Media:           hub.Media{ID: 2, URL: "/later.ts", MimeType: "video/mp2t"},
+			},
+		},
+	}
+	writeDiskPending(t, dir, pkg)
+	cfgHours := hub.Config{
+		StationID: 1,
+		TimeZone:  "UTC",
+		OperatingHours: map[string][]hub.HoursWindow{
+			"tue": {{Start: "09:00", End: "18:00"}},
+		},
+		Screens: []hub.Screen{{ID: 7, ADBSerial: "192.168.1.21:5555"}},
+	}
+	writeDiskConfig(t, dir, cfgHours)
+	seedMedia(t, dir, 1, "/today.ts")
+
+	cfg := testCfg(dir)
+	cfg.HubBaseURL = srv.URL
+	a, _ := newTestAgent(t, cfg, &fakeHub{cfg: cfgHours, pkg: pkg}, &fakePlayer{})
+	a.now = func() time.Time { return now }
+
+	if a.currentPending() == nil {
+		t.Fatal("pending package missing")
+	}
+	a.maybeRetryMissingCache(context.Background())
+	waitCache(t, a)
+
+	if laterHits.Load() != 0 {
+		t.Fatalf("day retry downloaded later media hits=%d", laterHits.Load())
+	}
+	if a.currentPending() != nil {
+		t.Fatal("pending package stayed pending after today's clips were ready")
+	}
+	if a.currentPackage() == nil || a.currentPackage().HeaderETag != `"pending-next-day"` {
+		t.Fatalf("pending package did not promote: %+v", a.currentPackage())
+	}
+}
+
+func TestFlushPlayEventsRetriesRetryablePost(t *testing.T) {
+	dir := t.TempDir()
+	h := &fakeHub{
+		postSeq: []int{500, 201, 201},
+		commands: []hub.Command{{
+			ID: "cmd_flush_retry", Type: "flush_play_events", ScreenAbsent: true, IssuedAt: "2026-12-28T10:00:00Z",
+		}},
+	}
+	a, _ := newTestAgent(t, testCfg(dir), h, &fakePlayer{})
+	first := report.Event{ScreenID: 7, MediaAssetID: 19, StartedAt: time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)}
+	second := report.Event{ScreenID: 7, MediaAssetID: 20, StartedAt: time.Date(2026, 12, 28, 10, 1, 0, 0, time.UTC)}
+	if err := a.queue.Enqueue(first, "7:19:2026-12-28T10:00:00Z"); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.queue.Enqueue(second, "7:20:2026-12-28T10:01:00Z"); err != nil {
+		t.Fatal(err)
+	}
+
+	a.pollCommands(context.Background())
+	posted := waitCommandResults(t, h, 1)
+
+	statuses, media := h.playPosts()
+	if len(statuses) < 2 {
+		t.Fatalf("PostPlayEvent statuses=%v want retry after 500", statuses)
+	}
+	if statuses[0] != 500 {
+		t.Fatalf("first status=%d want 500", statuses[0])
+	}
+	if len(media) < 2 || media[len(media)-1] != 20 {
+		t.Fatalf("later play event was not posted media=%v", media)
+	}
+	_, queued, err := a.queue.Peek()
+	if err != nil || queued {
+		t.Fatalf("queue leftover ok=%v err=%v", queued, err)
+	}
+	if len(posted) != 1 || posted[0].CommandID != "cmd_flush_retry" || !posted[0].OK {
+		t.Fatalf("results %+v", posted)
 	}
 }
 

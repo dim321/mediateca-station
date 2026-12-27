@@ -39,6 +39,8 @@ type fakeHub struct {
 	posts         []int
 	postedMedia   []int
 	post          int
+	postSeq       []int
+	postCalls     int
 	cfgHold       <-chan struct{}
 	pkgHold       <-chan struct{}
 	cmdHold       <-chan struct{}
@@ -122,9 +124,17 @@ func (f *fakeHub) PostPlayEvent(_ context.Context, _, mediaID int, _ time.Time) 
 		f.postHold()
 	}
 	f.mu.Lock()
-	f.posts = append(f.posts, f.post)
-	f.postedMedia = append(f.postedMedia, mediaID)
 	post := f.post
+	if len(f.postSeq) > 0 {
+		if f.postCalls < len(f.postSeq) {
+			post = f.postSeq[f.postCalls]
+		} else {
+			post = f.postSeq[len(f.postSeq)-1]
+		}
+		f.postCalls++
+	}
+	f.posts = append(f.posts, post)
+	f.postedMedia = append(f.postedMedia, mediaID)
 	f.mu.Unlock()
 	if post == 0 {
 		return 0, "", errors.New("dial")
@@ -384,6 +394,7 @@ func newTestAgent(t *testing.T, cfg config.File, h *fakeHub, p *fakePlayer) (*Ag
 	a.setOrientationFn = func(context.Context, string, string) error { return nil }
 	t.Cleanup(func() {
 		a.stopWorkers()
+		a.stopCache()
 		a.waitCacheIdle()
 	})
 	return a, buf
@@ -1834,11 +1845,22 @@ func TestDrainDrops404AndKeepsNetworkError(t *testing.T) {
 }
 
 type fakeCmdExec struct {
-	mu   sync.Mutex
-	runs []hub.Command
+	mu    sync.Mutex
+	runs  []hub.Command
+	hold  <-chan struct{}
+	start chan struct{}
 }
 
 func (f *fakeCmdExec) Run(_ context.Context, cmd hub.Command) hub.CommandResult {
+	if f.start != nil {
+		select {
+		case f.start <- struct{}{}:
+		default:
+		}
+	}
+	if f.hold != nil {
+		<-f.hold
+	}
 	f.mu.Lock()
 	f.runs = append(f.runs, cmd)
 	f.mu.Unlock()

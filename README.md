@@ -3,12 +3,15 @@
 Station process for one location. It plays playlists that the Broadcast Hub
 already built. It does not create playlists, orders, or `.ts` files.
 
-The mini-PC downloads the hub package (`GET /api/agent/v3/package`) and screen
-list (`GET /api/agent/v1/config`). The station joins the v3 catalog into the
+The mini-PC polls `GET /api/agent/v1/commands` about once a minute and runs
+the station commands the hub returns. `sync_package` downloads the hub
+package (`GET /api/agent/v3/package`) and screen list
+(`GET /api/agent/v1/config`). The station joins the v3 catalog into the
 runtime media fields used for cache and playback. Until the first successful
 v3 promote, a disk snapshot from `GET /api/agent/v2/package` stays on air.
 Stations that have not updated the binary still fetch v2. Video in either
-package is already MPEG-TS. Proof of play is `POST /api/agent/v1/play_events`.
+package is already MPEG-TS. Proof of play is `POST /api/agent/v1/play_events`,
+sent when the hub issues `flush_play_events`.
 
 **Lab (VLC):** serve clips over HTTP and open them in VLC via ADB — see
 [Television](#television) and [Mini-PC](#mini-pc).
@@ -251,8 +254,9 @@ to `stream_backend: builtin` and removing the external binary.
 
 ### Smoke test on media-voxel
 
-1. Hub has a near-future schedule entry for the screen; wait for poll (or
-   restart station) so one clip is cached under `data_dir/media/`.
+1. Hub has a near-future schedule entry for the screen; wait for a
+   `sync_package` command (or restart station for the one-shot cold start)
+   so one clip is cached under `data_dir/media/`.
 2. When the entry goes on air, watch logs:
 
    ```bash
@@ -286,15 +290,32 @@ Re-running the script refreshes the binary and restarts `mediateca-station`.
 
 ## Hub control plane (M2)
 
-On the Voxel path, station still polls config and package and drains
-`play_events`. Hub must also expose the M2 agent routes (Bearer token, same as
-today):
+On the Voxel path, station polls `GET /api/agent/v1/commands` every
+60 seconds ±15 seconds of jitter. YAML `poll_interval` does not drive that
+hub poll. Config, package, telemetry, and play-event POST wait for a hub
+command, except one cold-start fetch of config and package when no valid
+package is on disk. Hub must expose the M2 agent routes (Bearer token, same
+as today):
 
 | Method | Path |
 | --- | --- |
+| `GET` | `/api/agent/v1/config` |
+| `GET` | `/api/agent/v3/package` |
 | `POST` | `/api/agent/v1/telemetry` |
+| `POST` | `/api/agent/v1/play_events` |
 | `GET` | `/api/agent/v1/commands` |
 | `POST` | `/api/agent/v1/command_results` |
+
+Station commands (`screen_id` null):
+
+| type | station action | success ack |
+| --- | --- | --- |
+| `report_telemetry` | one telemetry POST | POST ok |
+| `sync_package` | fetch config, then package | config stored and package accepted or 304 |
+| `flush_play_events` | drain the local play-event queue | queue empty |
+
+`sync_package` acks after JSON is on disk. Clip downloads continue after ack.
+Play events stay on disk until `flush_play_events`.
 
 Hub config may include `tv_monitor` (`health_interval_seconds`,
 `auto_restart_when_not_playing`, `telemetry_interval_seconds`). Normative JSON
@@ -327,9 +348,9 @@ For **`screenshot`** and **`record`**, Hub should put a signed
 URL, then posts `command_results` with `ok` / `error` only (no file in the JSON
 body).
 
-HTTP **401** on telemetry or commands pauses telemetry, command polling, and
-`play_events` drain until a later config or package poll succeeds (same rule as
-the existing play reporter). Air from cache continues.
+HTTP **401** on telemetry, commands, or command results pauses reporting.
+The command timer still calls `GET /api/agent/v1/commands`. A later successful
+command poll clears the pause. Air from cache continues.
 
 ### Station command: `fetch_screens`
 
@@ -401,6 +422,6 @@ journalctl -u mediateca-station -f
 `skip` lines use `reason=late`, `reason=missing_file`, `reason=conflict`, or
 `reason=ignored_entry`. `hub token rejected` means the bearer token was
 refused; playback of the stored package continues, and new play reports wait
-until a later poll succeeds. Play-event POST and a sibling screen's EOF wait
-do not pause covering of other screens. The token and the HTTP secret are not
-written to the log.
+until a later successful `GET /api/agent/v1/commands` clears the pause.
+Play-event POST and a sibling screen's EOF wait do not pause covering of
+other screens. The token and the HTTP secret are not written to the log.

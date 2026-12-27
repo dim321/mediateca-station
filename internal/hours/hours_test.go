@@ -55,3 +55,31 @@ func TestEmptyHoursNotOpenNotNight(t *testing.T) {
 		t.Fatal("empty map must not be night")
 	}
 }
+
+func TestOpenAtAsiaKrasnoyarsk(t *testing.T) {
+	raw := map[string][]hub.HoursWindow{
+		"mon": {{Start: "09:00", End: "18:00"}},
+	}
+	// 03:00 UTC is 10:00 in Asia/Krasnoyarsk (UTC+7).
+	now := time.Date(2026, 12, 28, 3, 0, 0, 0, time.UTC)
+	if !OpenAt("Asia/Krasnoyarsk", raw, now) {
+		t.Fatal("expected open in Asia/Krasnoyarsk")
+	}
+	if OpenAt("UTC", raw, now) {
+		t.Fatal("03:00 UTC must stay closed for a UTC 09:00 window")
+	}
+}
+
+func TestUnloadableZoneIsUnknownHours(t *testing.T) {
+	raw := map[string][]hub.HoursWindow{
+		"mon": {{Start: "09:00", End: "18:00"}},
+	}
+	openNow := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+	if OpenAt("Krasnoyarsk", raw, openNow) {
+		t.Fatal("unloadable zone must not be treated as open UTC")
+	}
+	nightNow := time.Date(2026, 12, 28, 19, 0, 0, 0, time.UTC)
+	if NightStarted("Krasnoyarsk", raw, nightNow) {
+		t.Fatal("unloadable zone must not be treated as night UTC")
+	}
+}

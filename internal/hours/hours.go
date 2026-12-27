@@ -1,22 +1,27 @@
 package hours
 
 import (
+	"fmt"
 	"time"
+	_ "time/tzdata"
 
 	"mediateca-station/internal/hub"
 )
 
 var weekdayKeys = []string{"sun", "mon", "tue", "wed", "thu", "fri", "sat"}
 
-func loadLocation(tz string) *time.Location {
+// LoadLocation resolves a config time_zone. An empty name means UTC.
+// A non-empty name that cannot be loaded is an error; callers must not
+// substitute UTC for that case.
+func LoadLocation(tz string) (*time.Location, error) {
 	if tz == "" {
-		return time.UTC
+		return time.UTC, nil
 	}
 	loc, err := time.LoadLocation(tz)
 	if err != nil {
-		return time.UTC
+		return nil, fmt.Errorf("time zone %q: %w", tz, err)
 	}
-	return loc
+	return loc, nil
 }
 
 func hasAnyWindows(raw map[string][]hub.HoursWindow) bool {
@@ -44,7 +49,11 @@ func OpenAt(tz string, raw map[string][]hub.HoursWindow, now time.Time) bool {
 	if !hasAnyWindows(raw) {
 		return false
 	}
-	local := now.In(loadLocation(tz))
+	loc, err := LoadLocation(tz)
+	if err != nil {
+		return false
+	}
+	local := now.In(loc)
 	windows := raw[weekdayKey(local)]
 	for _, w := range windows {
 		start, ok1 := parseClockOnDate(local, w.Start)
@@ -64,7 +73,11 @@ func NightStarted(tz string, raw map[string][]hub.HoursWindow, now time.Time) bo
 	if !hasAnyWindows(raw) {
 		return false
 	}
-	local := now.In(loadLocation(tz))
+	loc, err := LoadLocation(tz)
+	if err != nil {
+		return false
+	}
+	local := now.In(loc)
 	windows := raw[weekdayKey(local)]
 	if len(windows) == 0 {
 		return true

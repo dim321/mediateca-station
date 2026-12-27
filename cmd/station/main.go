@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	_ "time/tzdata"
 
 	"mediateca-station/internal/agent"
 	"mediateca-station/internal/config"

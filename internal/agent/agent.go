@@ -129,7 +129,13 @@ type Agent struct {
 	pollWG       sync.WaitGroup
 	drainWG      sync.WaitGroup
 	drainMu      sync.Mutex
+	syncMu       sync.Mutex
+	hubRawMu     sync.Mutex
+	cmdRunMu     sync.Mutex
+	runningCmds  map[string]struct{}
 
+	cacheCtx      context.Context
+	cacheCancel   context.CancelFunc
 	workerCtx     context.Context
 	workerCancel  context.CancelFunc
 	screenMu      sync.Mutex
@@ -201,6 +207,7 @@ func newAgent(cfg config.File, h Hub, p Player, log *slog.Logger) (*Agent, error
 		return nil, err
 	}
 	workerCtx, workerCancel := context.WithCancel(context.Background())
+	cacheCtx, cacheCancel := context.WithCancel(context.Background())
 	a := &Agent{
 		cfg:           cfg,
 		hub:           h,
@@ -218,7 +225,10 @@ func newAgent(cfg config.File, h Hub, p Player, log *slog.Logger) (*Agent, error
 		drainNotify:   make(chan struct{}, 1),
 		workerCtx:     workerCtx,
 		workerCancel:  workerCancel,
+		cacheCtx:      cacheCtx,
+		cacheCancel:   cacheCancel,
 		screenWorkers: map[int]*screenWorker{},
+		runningCmds:   map[string]struct{}{},
 	}
 	_, _, a.telemetryInterval = health.TVMonitorSettings(nil)
 	if cfg.VoxelPath() {
@@ -395,6 +405,7 @@ func (a *Agent) loop(ctx context.Context) error {
 		case <-ctx.Done():
 			a.pollWG.Wait()
 			a.drainWG.Wait()
+			a.stopCache()
 			a.cacheWG.Wait()
 			a.stopWorkers()
 			return nil
@@ -526,14 +537,22 @@ func (a *Agent) maybeRetryMissingCache(ctx context.Context) {
 		return
 	}
 	now := a.now()
+	if _, err := hours.LoadLocation(cfg.TimeZone); err != nil {
+		a.logBadTimeZone(cfg.TimeZone, err)
+	}
 	open := hours.OpenAt(cfg.TimeZone, cfg.OperatingHours, now)
 	night := hours.NightStarted(cfg.TimeZone, cfg.OperatingHours, now)
 	if !open && !night {
 		return
 	}
-	if a.packageHasMissingMedia() {
+	if a.packageHasMissingMedia() || a.pendingReadyToPromote() {
 		a.kickCache(ctx)
 	}
+}
+
+func (a *Agent) pendingReadyToPromote() bool {
+	pending := a.currentPending()
+	return pending != nil && a.packageMediaReady(*pending)
 }
 
 func (a *Agent) nightNow() bool {
@@ -541,18 +560,28 @@ func (a *Agent) nightNow() bool {
 	if cfg == nil {
 		return false
 	}
+	if _, err := hours.LoadLocation(cfg.TimeZone); err != nil {
+		a.logBadTimeZone(cfg.TimeZone, err)
+	}
 	return hours.NightStarted(cfg.TimeZone, cfg.OperatingHours, a.now())
 }
 
-func cacheLocation(tz string) *time.Location {
-	if tz == "" {
-		return time.UTC
-	}
-	loc, err := time.LoadLocation(tz)
+func (a *Agent) cacheLocation(tz string) *time.Location {
+	loc, err := hours.LoadLocation(tz)
 	if err != nil {
-		return time.UTC
+		a.logBadTimeZone(tz, err)
+		return nil
 	}
 	return loc
+}
+
+func (a *Agent) logBadTimeZone(tz string, err error) {
+	if a.log == nil {
+		return
+	}
+	a.logOnce("tz:"+tz, func() {
+		a.log.Error("time zone", "time_zone", tz, "err", err.Error())
+	})
 }
 
 func (a *Agent) cacheToday() string {
@@ -560,7 +589,11 @@ func (a *Agent) cacheToday() string {
 	if cfg := a.currentHubConfig(); cfg != nil {
 		tz = cfg.TimeZone
 	}
-	return a.now().In(cacheLocation(tz)).Format("2006-01-02")
+	loc := a.cacheLocation(tz)
+	if loc == nil {
+		return ""
+	}
+	return a.now().In(loc).Format("2006-01-02")
 }
 
 func (a *Agent) cacheDownloadItems(pkg *hub.Package) []cache.Item {
@@ -659,17 +692,18 @@ func (a *Agent) setReportPaused(paused bool) {
 }
 
 func (a *Agent) poll(ctx context.Context) {
-	_, _ = a.syncHubPackage(ctx, false)
+	_, _ = a.syncHubPackage(ctx, true)
 }
 
 // syncHubPackage fetches config then package. packageOK is true when the
 // package was accepted or the hub returned 304 after a v3 package was
 // already accepted. configStored is true only when FetchConfig and
-// storeConfig both succeeded. Cold start and poll keep treating a config
-// fetch error as non-fatal. When requireConfig is set (sync_package), a
-// config fetch or store failure skips package accept so the previous
-// package stays.
+// storeConfig both succeeded. When requireConfig is set (sync_package and
+// cold start), a config fetch or store failure skips package accept so
+// the previous package stays.
 func (a *Agent) syncHubPackage(ctx context.Context, requireConfig bool) (configStored bool, packageOK bool) {
+	a.syncMu.Lock()
+	defer a.syncMu.Unlock()
 	cfg, err := a.hub.FetchConfig(ctx)
 	if errors.Is(err, hub.ErrUnauthorized) {
 		a.pauseToken()
@@ -807,8 +841,25 @@ func (a *Agent) markV3Source() error {
 	return nil
 }
 
-func (a *Agent) kickCache(ctx context.Context) {
+func (a *Agent) cacheContext() context.Context {
+	if a.cacheCtx != nil {
+		return a.cacheCtx
+	}
+	return context.Background()
+}
+
+func (a *Agent) stopCache() {
+	if a.cacheCancel != nil {
+		a.cacheCancel()
+	}
+}
+
+func (a *Agent) kickCache(context.Context) {
 	if a.cache == nil {
+		return
+	}
+	ctx := a.cacheContext()
+	if ctx.Err() != nil {
 		return
 	}
 	a.cacheMu.Lock()
@@ -855,20 +906,34 @@ func (a *Agent) runCachePass(ctx context.Context) {
 	night := a.nightNow()
 	today := a.cacheToday()
 	keep := map[int]struct{}{}
-	var items []cache.Item
+	var todayItems, laterItems []cache.Item
 	if current != nil {
 		for _, item := range mediaItemsOf(current) {
 			keep[item.ID] = struct{}{}
 		}
-		items = append(items, mediaItemsForCache(current, today, night)...)
+		todayItems = append(todayItems, mediaItemsForCache(current, today, false)...)
+		if night {
+			laterItems = append(laterItems, laterHorizonItems(current, today)...)
+		}
 	}
 	if pending != nil {
 		for _, item := range mediaItemsOf(pending) {
 			keep[item.ID] = struct{}{}
 		}
-		items = append(items, mediaItemsForCache(pending, today, night)...)
+		todayItems = append(todayItems, mediaItemsForCache(pending, today, false)...)
+		if night {
+			laterItems = append(laterItems, laterHorizonItems(pending, today)...)
+		}
 	}
-	if err := a.cache.ReconcileKeep(ctx, a.cfg.HubBaseURL, uniqueItems(items), keep); err != nil {
+	items := uniqueItems(append(todayItems, laterItems...))
+	laterKeys := itemKeySet(uniqueItems(laterItems))
+	allow := func(item cache.Item) bool {
+		if _, later := laterKeys[itemKey(item)]; !later {
+			return true
+		}
+		return a.nightNow()
+	}
+	if err := a.cache.ReconcileKeepIf(ctx, a.cfg.HubBaseURL, items, keep, allow); err != nil {
 		a.log.Error("cache", "err", err.Error())
 	}
 	pending = a.currentPending()
@@ -879,6 +944,12 @@ func (a *Agent) runCachePass(ctx context.Context) {
 		}
 		a.log.Info("poll", "result", "package")
 		a.notifyCache()
+		return
+	}
+	if current = a.currentPackage(); current != nil {
+		if err := a.cache.CommitStaged(mediaItemsOf(current)); err != nil {
+			a.log.Error("commit staged", "err", err.Error())
+		}
 	}
 }
 
@@ -913,8 +984,41 @@ func (a *Agent) pollCommands(ctx context.Context) {
 	if len(resp.Commands) == 0 {
 		return
 	}
-	commands := append([]hub.Command(nil), resp.Commands...)
-	go a.runCommands(context.WithoutCancel(ctx), commands)
+	commands := a.takeNewCommands(resp.Commands)
+	if len(commands) == 0 {
+		return
+	}
+	go func() {
+		defer a.releaseCommands(commands)
+		a.runCommands(context.WithoutCancel(ctx), commands)
+	}()
+}
+
+func (a *Agent) takeNewCommands(cmds []hub.Command) []hub.Command {
+	a.cmdRunMu.Lock()
+	defer a.cmdRunMu.Unlock()
+	if a.runningCmds == nil {
+		a.runningCmds = map[string]struct{}{}
+	}
+	out := make([]hub.Command, 0, len(cmds))
+	for _, cmd := range cmds {
+		if cmd.ID != "" {
+			if _, running := a.runningCmds[cmd.ID]; running {
+				continue
+			}
+			a.runningCmds[cmd.ID] = struct{}{}
+		}
+		out = append(out, cmd)
+	}
+	return out
+}
+
+func (a *Agent) releaseCommands(cmds []hub.Command) {
+	a.cmdRunMu.Lock()
+	defer a.cmdRunMu.Unlock()
+	for _, cmd := range cmds {
+		delete(a.runningCmds, cmd.ID)
+	}
 }
 
 func (a *Agent) runCommands(ctx context.Context, cmds []hub.Command) {
@@ -1173,16 +1277,31 @@ func (a *Agent) runSyncPackage(ctx context.Context, cmd hub.Command) hub.Command
 	return stationCommandFail(cmd.ID, "sync_package failed", a.now())
 }
 
+const flushPlayEventsBudget = 15 * time.Minute
+const flushPlayEventsRetryWait = 200 * time.Millisecond
+
 func (a *Agent) runFlushPlayEvents(ctx context.Context, cmd hub.Command) hub.CommandResult {
-	a.drain(ctx)
-	_, queued, err := a.queue.Peek()
-	if err != nil {
-		return stationCommandFail(cmd.ID, err.Error(), a.now())
+	deadline := time.Now().Add(flushPlayEventsBudget)
+	for {
+		a.drain(ctx)
+		_, queued, err := a.queue.Peek()
+		if err != nil {
+			return stationCommandFail(cmd.ID, err.Error(), a.now())
+		}
+		if !queued {
+			return stationCommandOK(cmd.ID, a.now())
+		}
+		if a.isReportPaused() || ctx.Err() != nil || !time.Now().Before(deadline) {
+			return stationCommandFail(cmd.ID, "play events remain", a.now())
+		}
+		timer := time.NewTimer(flushPlayEventsRetryWait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return stationCommandFail(cmd.ID, "play events remain", a.now())
+		case <-timer.C:
+		}
 	}
-	if queued {
-		return stationCommandFail(cmd.ID, "play events remain", a.now())
-	}
-	return stationCommandOK(cmd.ID, a.now())
 }
 
 func (a *Agent) postTelemetry(ctx context.Context) error {
@@ -1859,7 +1978,7 @@ func uniqueItems(items []cache.Item) []cache.Item {
 	seen := map[string]struct{}{}
 	out := make([]cache.Item, 0, len(items))
 	for _, item := range items {
-		key := strconv.Itoa(item.ID) + "\x00" + item.URL
+		key := itemKey(item)
 		if _, ok := seen[key]; ok {
 			continue
 		}
@@ -1867,6 +1986,31 @@ func uniqueItems(items []cache.Item) []cache.Item {
 		out = append(out, item)
 	}
 	return out
+}
+
+func itemKey(item cache.Item) string {
+	return strconv.Itoa(item.ID) + "\x00" + item.URL
+}
+
+func itemKeySet(items []cache.Item) map[string]struct{} {
+	out := map[string]struct{}{}
+	for _, item := range items {
+		out[itemKey(item)] = struct{}{}
+	}
+	return out
+}
+
+func laterHorizonItems(pkg *hub.Package, today string) []cache.Item {
+	todayItems := mediaItemsForCache(pkg, today, false)
+	todayKeys := itemKeySet(todayItems)
+	var later []cache.Item
+	for _, item := range mediaItemsForCache(pkg, today, true) {
+		if _, ok := todayKeys[itemKey(item)]; ok {
+			continue
+		}
+		later = append(later, item)
+	}
+	return later
 }
 
 func (a *Agent) packageMediaReady(pkg hub.Package) bool {
@@ -1909,6 +2053,8 @@ func (a *Agent) storeConfig(cfg hub.Config) error {
 	if err != nil {
 		return err
 	}
+	a.hubRawMu.Lock()
+	defer a.hubRawMu.Unlock()
 	if a.hubRaw != nil && bytes.Equal(a.hubRaw, raw) {
 		copied := cfg
 		a.stateMu.Lock()

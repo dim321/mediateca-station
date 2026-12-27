@@ -186,23 +186,56 @@ func (c *Cache) Reconcile(ctx context.Context, base string, items []Item) error 
 // not in keep. keep may be a superset of items so a pending playlist can
 // download without deleting files the still-current playlist needs.
 func (c *Cache) ReconcileKeep(ctx context.Context, base string, items []Item, keep map[int]struct{}) error {
+	return c.ReconcileKeepIf(ctx, base, items, keep, nil)
+}
+
+// ReconcileKeepIf is ReconcileKeep with a start gate. allow is checked
+// immediately before each download starts; a false result skips that item.
+// Items are started in slice order with the same two-download cap.
+func (c *Cache) ReconcileKeepIf(ctx context.Context, base string, items []Item, keep map[int]struct{}, allow func(Item) bool) error {
 	if err := os.MkdirAll(c.Dir, 0o700); err != nil {
 		return err
 	}
 	if keep == nil {
 		keep = itemIDs(items)
 	}
+	jobs := make(chan Item)
 	var wg sync.WaitGroup
 	errCh := make(chan error, len(items))
-	for _, item := range items {
-		wg.Add(1)
-		go func(item Item) {
-			defer wg.Done()
-			if err := c.ensure(ctx, base, item); err != nil {
-				errCh <- err
-			}
-		}(item)
+	workers := 2
+	if len(items) < workers {
+		workers = len(items)
 	}
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for item := range jobs {
+				if allow != nil && !allow(item) {
+					continue
+				}
+				if err := c.ensure(ctx, base, item); err != nil {
+					errCh <- err
+				}
+			}
+		}()
+	}
+	for _, item := range items {
+		select {
+		case <-ctx.Done():
+			close(jobs)
+			wg.Wait()
+			close(errCh)
+			var errs []error
+			for err := range errCh {
+				errs = append(errs, err)
+			}
+			errs = append(errs, ctx.Err())
+			return errors.Join(errs...)
+		case jobs <- item:
+		}
+	}
+	close(jobs)
 	wg.Wait()
 	close(errCh)
 	var errs []error
@@ -216,7 +249,8 @@ func (c *Cache) ReconcileKeep(ctx context.Context, base string, items []Item, ke
 }
 
 // CommitStaged publishes staged replacements into the live cache names.
-// Call only after the pending package has become current.
+// Call for the live package after a cache pass, and after a pending
+// package has become current.
 func (c *Cache) CommitStaged(items []Item) error {
 	var errs []error
 	for _, item := range items {
