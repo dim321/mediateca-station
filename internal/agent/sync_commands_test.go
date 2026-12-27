@@ -717,11 +717,10 @@ func TestMaybeRetryMissingCacheSkipsGap(t *testing.T) {
 
 func TestCommandPollTimerReTicksPlaybackAfterClockCorrection(t *testing.T) {
 	dir := t.TempDir()
-	// Times must be anchored to the real clock: schedule wake uses time.Until,
-	// so a fixed historical playAt can land in the real past and spin ticks
-	// without relying on the command-poll notifyPoll path.
-	playAt := time.Now().UTC().Add(2 * time.Hour).Truncate(time.Second)
-	staleNow := playAt.Add(-48 * time.Hour)
+	// Schedule wake uses time.Until against the real clock. Anchor staleNow to
+	// real UTC so the first wake stays in the future until we bump the fake clock.
+	staleNow := time.Now().UTC().Truncate(time.Second)
+	playAt := staleNow.Add(2 * time.Hour)
 	correctedNow := playAt.Add(1 * time.Second)
 	seedReady(t, dir, 19, "/clip.ts")
 	pkg := pkgAt(playAt, 19, []int{7})
