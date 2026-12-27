@@ -717,7 +717,10 @@ func TestMaybeRetryMissingCacheSkipsGap(t *testing.T) {
 
 func TestCommandPollTimerReTicksPlaybackAfterClockCorrection(t *testing.T) {
 	dir := t.TempDir()
-	playAt := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+	// Times must be anchored to the real clock: schedule wake uses time.Until,
+	// so a fixed historical playAt can land in the real past and spin ticks
+	// without relying on the command-poll notifyPoll path.
+	playAt := time.Now().UTC().Add(2 * time.Hour).Truncate(time.Second)
 	staleNow := playAt.Add(-48 * time.Hour)
 	correctedNow := playAt.Add(1 * time.Second)
 	seedReady(t, dir, 19, "/clip.ts")
@@ -743,13 +746,13 @@ func TestCommandPollTimerReTicksPlaybackAfterClockCorrection(t *testing.T) {
 	go func() { done <- a.loop(ctx) }()
 
 	deadline := time.Now().Add(2 * time.Second)
-	for h.commandFetches() < 1 && time.Now().Before(deadline) {
+	for h.commandFetches() < 2 && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
 	}
-	if h.commandFetches() < 1 {
+	if h.commandFetches() < 2 {
 		cancel()
 		<-done
-		t.Fatal("command poll did not run")
+		t.Fatal("command poll timer did not tick")
 	}
 	if p.startCount() != 0 {
 		cancel()
