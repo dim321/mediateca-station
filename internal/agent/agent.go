@@ -459,10 +459,10 @@ func (a *Agent) pollLoop(ctx context.Context) {
 			timer.Stop()
 			return
 		case <-timer.C:
-			if a.isReportPaused() {
-				continue
-			}
+			// 401 pauses reporting, but the timer still GETs /commands so a
+			// later success can clear the pause the way the old poll did.
 			a.pollCommands(ctx)
+			a.maybeRetryMissingCache(ctx)
 			a.maybeNightCache(ctx)
 		}
 	}
@@ -507,6 +507,29 @@ func (a *Agent) coldStartIfNeeded(ctx context.Context) {
 
 func (a *Agent) syncPackage(ctx context.Context) {
 	a.poll(ctx)
+}
+
+func (a *Agent) maybeRetryMissingCache(ctx context.Context) {
+	if a.packageHasMissingMedia() {
+		a.kickCache(ctx)
+	}
+}
+
+func (a *Agent) packageHasMissingMedia() bool {
+	if a.cache == nil {
+		return false
+	}
+	for _, pkg := range []*hub.Package{a.currentPackage(), a.currentPending()} {
+		if pkg == nil {
+			continue
+		}
+		for _, item := range mediaItemsOf(pkg) {
+			if !a.cache.Available(item.ID, item.URL) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (a *Agent) maybeNightCache(ctx context.Context) {
@@ -803,6 +826,10 @@ func (a *Agent) pollCommands(ctx context.Context) {
 		a.log.Error("hub commands", "err", err.Error())
 		return
 	}
+	// A successful command poll is the quiet-loop equivalent of the old
+	// config/package 200/304: it proves the token works again. Telemetry,
+	// package, config, and play-event posts still wait for hub commands.
+	a.setReportPaused(false)
 	if len(resp.Commands) == 0 {
 		return
 	}

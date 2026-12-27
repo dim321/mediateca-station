@@ -105,6 +105,18 @@ func (f *fakeHub) commandStarts() int {
 	return f.cmdStarted
 }
 
+func (f *fakeHub) setFetchCmdErr(err error) {
+	f.mu.Lock()
+	f.fetchCmdErr = err
+	f.mu.Unlock()
+}
+
+func (f *fakeHub) setCommands(cmds []hub.Command) {
+	f.mu.Lock()
+	f.commands = append([]hub.Command(nil), cmds...)
+	f.mu.Unlock()
+}
+
 func (f *fakeHub) PostPlayEvent(_ context.Context, _, mediaID int, _ time.Time) (int, string, error) {
 	if f.postHold != nil {
 		f.postHold()
