@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"os"
@@ -24,6 +25,7 @@ import (
 	"mediateca-station/internal/config"
 	"mediateca-station/internal/fsutil"
 	"mediateca-station/internal/health"
+	"mediateca-station/internal/hours"
 	"mediateca-station/internal/httpmedia"
 	"mediateca-station/internal/hub"
 	"mediateca-station/internal/leases"
@@ -350,22 +352,17 @@ func (a *Agent) loop(ctx context.Context) error {
 	schedule := time.NewTimer(time.Until(a.wake(a.now())))
 	defer schedule.Stop()
 
-	// Telemetry must not share the select with poll: cache downloads can
-	// last up to DownloadTimeout, and a stuck or merely slow channel would
-	// otherwise freeze hub snapshots for the whole transfer. Own goroutine
-	// keeps posting while cache fills.
-	go a.telemetryLoop(ctx)
-
-	// Package and config fetch stay off the tick select so a slow Hub
-	// download cannot push covering past late_threshold.
+	// Command poll stays off the tick select so a slow Hub call cannot
+	// push covering past late_threshold. Config, package, telemetry, and
+	// play-event POST wait for hub commands (or one-shot cold start).
 	a.pollWG.Add(1)
 	go func() {
 		defer a.pollWG.Done()
 		a.pollLoop(ctx)
 	}()
 
-	// Play-event POST must not share the schedule select: Hub latency on
-	// this path can exceed late_threshold.
+	// drainLoop stays as a local waiter. Play events stay on disk until
+	// flush_play_events; notifyDrain must not POST on its own.
 	a.drainWG.Add(1)
 	go func() {
 		defer a.drainWG.Done()
@@ -409,13 +406,11 @@ func (a *Agent) loop(ctx context.Context) error {
 }
 
 func (a *Agent) drainLoop(ctx context.Context) {
-	a.drain(ctx)
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-a.drainNotify:
-			a.drain(ctx)
 		}
 	}
 }
@@ -430,19 +425,49 @@ func (a *Agent) notifyDrain() {
 	}
 }
 
+func commandPollDelay() time.Duration {
+	jitter := time.Duration(rand.IntN(31)-15) * time.Second
+	return 60*time.Second + jitter
+}
+
 func (a *Agent) pollLoop(ctx context.Context) {
-	poll := time.NewTicker(a.cfg.PollInterval)
-	defer poll.Stop()
-	a.poll(ctx)
+	a.coldStartIfNeeded(ctx)
+	a.pollCommands(ctx)
 	a.notifyPoll()
 	for {
+		timer := time.NewTimer(commandPollDelay())
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return
-		case <-poll.C:
-			a.poll(ctx)
-			a.notifyPoll()
+		case <-timer.C:
+			if a.isReportPaused() {
+				continue
+			}
+			a.pollCommands(ctx)
+			a.maybeNightCache(ctx)
 		}
+	}
+}
+
+func (a *Agent) coldStartIfNeeded(ctx context.Context) {
+	if a.currentPackage() != nil || a.currentPending() != nil {
+		return
+	}
+	a.syncPackage(ctx)
+}
+
+func (a *Agent) syncPackage(ctx context.Context) {
+	a.poll(ctx)
+}
+
+func (a *Agent) maybeNightCache(ctx context.Context) {
+	cfg := a.currentHubConfig()
+	if cfg == nil {
+		return
+	}
+	if hours.NightStarted(cfg.TimeZone, cfg.OperatingHours, a.now()) {
+		a.kickCache(ctx)
 	}
 }
 
@@ -456,25 +481,6 @@ func (a *Agent) notifyPoll() {
 	}
 }
 
-func (a *Agent) telemetryLoop(ctx context.Context) {
-	interval := a.effectiveTelemetryInterval()
-	tele := time.NewTicker(interval)
-	defer tele.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-tele.C:
-			if next := a.effectiveTelemetryInterval(); next != interval {
-				tele.Stop()
-				interval = next
-				tele = time.NewTicker(interval)
-			}
-			a.postTelemetry(ctx)
-		}
-	}
-}
-
 func resetScheduleTimer(t *time.Timer, wakeAt time.Time) {
 	next := time.Until(wakeAt)
 	if !t.Stop() {
@@ -484,17 +490,6 @@ func resetScheduleTimer(t *time.Timer, wakeAt time.Time) {
 		}
 	}
 	t.Reset(next)
-}
-
-func (a *Agent) effectiveTelemetryInterval() time.Duration {
-	a.stateMu.RLock()
-	interval := a.telemetryInterval
-	a.stateMu.RUnlock()
-	if interval > 0 {
-		return interval
-	}
-	_, _, d := health.TVMonitorSettings(nil)
-	return d
 }
 
 func (a *Agent) currentPackage() *hub.Package {

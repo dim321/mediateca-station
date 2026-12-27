@@ -50,13 +50,20 @@ type fakeHub struct {
 	telePosts      int
 	lastTelemetry  hub.Telemetry
 	commandResults []hub.CommandResult
+	cfgFetches     int
+	pkgFetches     int
+	cmdFetches     int
 }
 
 func (f *fakeHub) FetchConfig(context.Context) (hub.Config, error) {
 	if f.cfgHold != nil {
 		<-f.cfgHold
 	}
-	return f.cfg, f.cfgErr
+	f.mu.Lock()
+	f.cfgFetches++
+	cfg, err := f.cfg, f.cfgErr
+	f.mu.Unlock()
+	return cfg, err
 }
 
 func (f *fakeHub) FetchPackage(_ context.Context, ifNoneMatch string) (hub.Package, bool, error) {
@@ -64,9 +71,29 @@ func (f *fakeHub) FetchPackage(_ context.Context, ifNoneMatch string) (hub.Packa
 		<-f.pkgHold
 	}
 	f.mu.Lock()
+	f.pkgFetches++
 	f.lastNoneMatch = ifNoneMatch
+	pkg, notMod, err := f.pkg, f.notMod, f.pkgErr
 	f.mu.Unlock()
-	return f.pkg, f.notMod, f.pkgErr
+	return pkg, notMod, err
+}
+
+func (f *fakeHub) configFetches() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.cfgFetches
+}
+
+func (f *fakeHub) packageFetches() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.pkgFetches
+}
+
+func (f *fakeHub) commandFetches() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.cmdFetches
 }
 
 func (f *fakeHub) PostPlayEvent(_ context.Context, _, mediaID int, _ time.Time) (int, string, error) {
@@ -106,10 +133,15 @@ func (f *fakeHub) telemetryPosts() int {
 }
 
 func (f *fakeHub) FetchCommands(context.Context, string) (hub.CommandsResponse, error) {
-	if f.fetchCmdErr != nil {
-		return hub.CommandsResponse{}, f.fetchCmdErr
+	f.mu.Lock()
+	f.cmdFetches++
+	err := f.fetchCmdErr
+	cmds := append([]hub.Command(nil), f.commands...)
+	f.mu.Unlock()
+	if err != nil {
+		return hub.CommandsResponse{}, err
 	}
-	return hub.CommandsResponse{Commands: append([]hub.Command(nil), f.commands...)}, nil
+	return hub.CommandsResponse{Commands: cmds}, nil
 }
 
 func (f *fakeHub) PostCommandResults(_ context.Context, results []hub.CommandResult) error {
@@ -903,39 +935,41 @@ func TestLoopStartPostsPlayEventOnce(t *testing.T) {
 	go func() { done <- a.loop(ctx) }()
 
 	deadline := time.Now().Add(2 * time.Second)
-	for {
-		_, media := h.playPosts()
-		if p.startCount() == 1 && len(media) == 1 {
-			break
-		}
-		if time.Now().After(deadline) {
-			cancel()
-			<-done
-			t.Fatalf("start=%d posts=%v log=%s", p.startCount(), media, buf.String())
-		}
+	for p.startCount() == 0 && time.Now().Before(deadline) {
 		time.Sleep(20 * time.Millisecond)
+	}
+	if p.startCount() != 1 {
+		cancel()
+		<-done
+		t.Fatalf("start=%d log=%s", p.startCount(), buf.String())
 	}
 	time.Sleep(300 * time.Millisecond)
 	_, media := h.playPosts()
+	_, queued, err := a.queue.Peek()
 	cancel()
 	<-done
-	if len(media) != 1 {
-		t.Fatalf("posts=%v want one play event", media)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(media) != 0 {
+		t.Fatalf("posts=%v want 0 automatic play-event posts", media)
+	}
+	if !queued {
+		t.Fatal("play event must stay queued locally until flush")
 	}
 }
 
-func TestLoopDrain401PausesUntilSuccessfulPoll(t *testing.T) {
+func TestLoopCommands401PausesAndKeepsPlayback(t *testing.T) {
 	dir := t.TempDir()
 	seedReady(t, dir, 19, "/clip.ts")
 	start := time.Now().UTC().Truncate(time.Second)
 	pkg := pkgAt(start, 19, []int{7})
 	writeDiskPackage(t, dir, pkg)
-	pollHold := make(chan struct{})
 	h := &fakeHub{
-		cfg:     hub.Config{Screens: []hub.Screen{{ID: 7, ADBSerial: "192.168.1.21:5555"}}},
-		pkg:     pkg,
-		post:    401,
-		cfgHold: pollHold,
+		cfg:         hub.Config{Screens: []hub.Screen{{ID: 7, ADBSerial: "192.168.1.21:5555"}}},
+		pkg:         pkg,
+		post:        201,
+		fetchCmdErr: hub.ErrUnauthorized,
 	}
 	p := &fakePlayer{}
 	cfg := testCfg(dir)
@@ -952,7 +986,6 @@ func TestLoopDrain401PausesUntilSuccessfulPoll(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	if p.startCount() != 1 {
-		close(pollHold)
 		cancel()
 		<-done
 		t.Fatalf("playback did not continue after 401 log=%s", buf.String())
@@ -962,39 +995,16 @@ func TestLoopDrain401PausesUntilSuccessfulPoll(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	if !a.isReportPaused() {
-		close(pollHold)
 		cancel()
 		<-done
-		t.Fatal("drain 401 did not pause reporting")
+		t.Fatal("commands 401 did not pause reporting")
 	}
 	_, media := h.playPosts()
-	if len(media) != 1 {
-		close(pollHold)
-		cancel()
-		<-done
-		t.Fatalf("401 posts=%v want one attempt", media)
-	}
-
-	h.mu.Lock()
-	h.post = 201
-	h.mu.Unlock()
-	close(pollHold)
-
-	deadline = time.Now().Add(2 * time.Second)
-	for {
-		_, media = h.playPosts()
-		if !a.isReportPaused() && len(media) >= 2 {
-			break
-		}
-		if time.Now().After(deadline) {
-			cancel()
-			<-done
-			t.Fatalf("paused=%v posts=%v after successful poll", a.isReportPaused(), media)
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
 	cancel()
 	<-done
+	if len(media) != 0 {
+		t.Fatalf("posts=%v want 0 automatic play-event posts", media)
+	}
 }
 
 func TestLoopPackageErrorDrainDoesNotBlockCovering(t *testing.T) {
@@ -1030,23 +1040,22 @@ func TestLoopPackageErrorDrainDoesNotBlockCovering(t *testing.T) {
 	}
 	started := p.startCount()
 	close(hold)
-	postDeadline := time.Now().Add(2 * time.Second)
-	for {
-		_, media := h.playPosts()
-		if len(media) >= 1 {
-			break
-		}
-		if time.Now().After(postDeadline) {
-			cancel()
-			<-done
-			t.Fatalf("queued event was not posted after package error log=%s", buf.String())
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
+	time.Sleep(200 * time.Millisecond)
+	_, media := h.playPosts()
+	_, queued, err := a.queue.Peek()
 	cancel()
 	<-done
+	if err != nil {
+		t.Fatal(err)
+	}
 	if started != 1 {
-		t.Fatalf("starts=%d want 1 while drain held after package error log=%s", started, buf.String())
+		t.Fatalf("starts=%d want 1 while covering from disk package log=%s", started, buf.String())
+	}
+	if len(media) != 0 {
+		t.Fatalf("queued event posted automatically: posts=%v", media)
+	}
+	if !queued {
+		t.Fatal("queued event must stay local until flush")
 	}
 }
 
@@ -1537,19 +1546,14 @@ func TestLoopStartupReconcilesDiskPackageWithoutBlockingTelemetry(t *testing.T) 
 		t.Fatal("startup did not reconcile disk package")
 	}
 
-	// Telemetry must keep posting while startup reconcile waits on download (#22).
-	deadline := time.After(2 * time.Second)
-	for h.telemetryPosts() < 2 {
-		select {
-		case <-deadline:
-			close(hold)
-			close(dlRelease)
-			cancel()
-			<-done
-			t.Fatalf("telemetry posts=%d during startup reconcile; want >= 2", h.telemetryPosts())
-		default:
-			time.Sleep(10 * time.Millisecond)
-		}
+	// Quiet poll must not post telemetry while startup reconcile waits on download.
+	time.Sleep(200 * time.Millisecond)
+	if h.telemetryPosts() != 0 {
+		close(hold)
+		close(dlRelease)
+		cancel()
+		<-done
+		t.Fatalf("telemetry posts=%d during startup reconcile; want 0", h.telemetryPosts())
 	}
 
 	close(hold)
@@ -2259,10 +2263,7 @@ func TestLoopConfigFetchPastLateThresholdStartsCovering(t *testing.T) {
 	}
 }
 
-func TestTelemetryContinuesDuringBlockingPoll(t *testing.T) {
-	// Long reconcile/download used to block the main select, so telemetry
-	// ticks were dropped until cache finished. Telemetry runs on its own
-	// loop; a blocked poll must not freeze hub snapshots.
+func TestTelemetryDoesNotPostDuringBlockingColdStart(t *testing.T) {
 	hold := make(chan struct{})
 	h := &fakeHub{}
 	h.cfgHold = hold
@@ -2282,20 +2283,12 @@ func TestTelemetryContinuesDuringBlockingPoll(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- a.loop(ctx) }()
 
-	deadline := time.After(2 * time.Second)
-	for h.telemetryPosts() < 2 {
-		select {
-		case <-deadline:
-			close(hold)
-			cancel()
-			<-done
-			t.Fatalf("telemetry posts=%d while poll held; want >= 2", h.telemetryPosts())
-		case err := <-done:
-			close(hold)
-			t.Fatalf("loop exited early: %v", err)
-		default:
-			time.Sleep(10 * time.Millisecond)
-		}
+	time.Sleep(200 * time.Millisecond)
+	if h.telemetryPosts() != 0 {
+		close(hold)
+		cancel()
+		<-done
+		t.Fatalf("telemetry posts=%d while cold start held; want 0", h.telemetryPosts())
 	}
 	close(hold)
 	cancel()

@@ -1,0 +1,232 @@
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"mediateca-station/internal/hub"
+)
+
+func TestCommandPollDelayStaysWithinJitter(t *testing.T) {
+	for i := 0; i < 200; i++ {
+		d := commandPollDelay()
+		if d < 45*time.Second || d > 75*time.Second {
+			t.Fatalf("delay=%s", d)
+		}
+	}
+}
+
+func TestWorkingHoursPollHitsOnlyCommands(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+	seedReady(t, dir, 19, "/clip.ts")
+	pkg := pkgAt(now, 19, []int{7})
+	writeDiskPackage(t, dir, pkg)
+	writeDiskConfig(t, dir, openHoursConfig())
+
+	h := &fakeHub{
+		cfg:  openHoursConfig(),
+		pkg:  pkg,
+		post: 201,
+	}
+	cfg := testCfg(dir)
+	cfg.PollInterval = 20 * time.Millisecond
+	a, _ := newTestAgent(t, cfg, h, &fakePlayer{})
+	a.now = func() time.Time { return now }
+	a.telemetryInterval = 20 * time.Millisecond
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- a.loop(ctx) }()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for h.commandFetches() == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(150 * time.Millisecond)
+	cancel()
+	<-done
+
+	if h.commandFetches() < 1 {
+		t.Fatalf("FetchCommands=%d want >= 1", h.commandFetches())
+	}
+	if h.configFetches() != 0 {
+		t.Fatalf("FetchConfig=%d want 0", h.configFetches())
+	}
+	if h.packageFetches() != 0 {
+		t.Fatalf("FetchPackage=%d want 0", h.packageFetches())
+	}
+	if h.telemetryPosts() != 0 {
+		t.Fatalf("PostTelemetry=%d want 0", h.telemetryPosts())
+	}
+	_, media := h.playPosts()
+	if len(media) != 0 {
+		t.Fatalf("PostPlayEvent=%v want 0", media)
+	}
+}
+
+func TestColdStartFetchesPackageOnceWhenDiskEmpty(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+	h := &fakeHub{
+		cfg: openHoursConfig(),
+		pkg: pkgAt(now, 19, []int{7}),
+	}
+	cfg := testCfg(dir)
+	cfg.PollInterval = 20 * time.Millisecond
+	a, _ := newTestAgent(t, cfg, h, &fakePlayer{})
+	a.now = func() time.Time { return now }
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- a.loop(ctx) }()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for h.packageFetches() == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(150 * time.Millisecond)
+	cancel()
+	<-done
+
+	if h.configFetches() != 1 {
+		t.Fatalf("FetchConfig=%d want 1 cold start", h.configFetches())
+	}
+	if h.packageFetches() != 1 {
+		t.Fatalf("FetchPackage=%d want 1 cold start", h.packageFetches())
+	}
+	if h.commandFetches() < 1 {
+		t.Fatalf("FetchCommands=%d want >= 1", h.commandFetches())
+	}
+	if a.currentPackage() == nil && a.currentPending() == nil {
+		t.Fatal("cold start did not accept a package")
+	}
+}
+
+func TestUnknownHoursStayQuietWhenPackageOnDisk(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+	seedReady(t, dir, 19, "/clip.ts")
+	writeDiskPackage(t, dir, pkgAt(now, 19, []int{7}))
+
+	h := &fakeHub{post: 201}
+	cfg := testCfg(dir)
+	cfg.PollInterval = 20 * time.Millisecond
+	a, _ := newTestAgent(t, cfg, h, &fakePlayer{})
+	a.now = func() time.Time { return now }
+	a.telemetryInterval = 20 * time.Millisecond
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- a.loop(ctx) }()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for h.commandFetches() == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(150 * time.Millisecond)
+	cancel()
+	<-done
+
+	if h.commandFetches() < 1 {
+		t.Fatalf("FetchCommands=%d want >= 1", h.commandFetches())
+	}
+	if h.configFetches() != 0 || h.packageFetches() != 0 {
+		t.Fatalf("config=%d package=%d want quiet unknown hours", h.configFetches(), h.packageFetches())
+	}
+	if h.telemetryPosts() != 0 {
+		t.Fatalf("PostTelemetry=%d want 0", h.telemetryPosts())
+	}
+}
+
+func TestMaybeNightCacheDownloadsMissingMedia(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/clip.ts" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		hits.Add(1)
+		_, _ = w.Write([]byte("ts-night"))
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 28, 19, 0, 0, 0, time.UTC)
+	pkg := pkgAt(now.Add(-9*time.Hour), 19, []int{7})
+	writeDiskPackage(t, dir, pkg)
+	nightCfg := openHoursConfig()
+	writeDiskConfig(t, dir, nightCfg)
+
+	cfg := testCfg(dir)
+	cfg.HubBaseURL = srv.URL
+	a, _ := newTestAgent(t, cfg, &fakeHub{cfg: nightCfg, pkg: pkg}, &fakePlayer{})
+	a.now = func() time.Time { return now }
+
+	a.maybeNightCache(context.Background())
+	waitCache(t, a)
+	if hits.Load() < 1 {
+		t.Fatal("night poll must kick cache for missing media")
+	}
+	if !a.cache.Ready(19, "/clip.ts") {
+		t.Fatal("night cache did not store missing media")
+	}
+}
+
+func TestMaybeNightCacheSkipsDuringOpenHours(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		_, _ = w.Write([]byte("ts-day"))
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+	pkg := pkgAt(now, 19, []int{7})
+	writeDiskPackage(t, dir, pkg)
+	writeDiskConfig(t, dir, openHoursConfig())
+
+	cfg := testCfg(dir)
+	cfg.HubBaseURL = srv.URL
+	a, _ := newTestAgent(t, cfg, &fakeHub{cfg: openHoursConfig(), pkg: pkg}, &fakePlayer{})
+	a.now = func() time.Time { return now }
+
+	a.maybeNightCache(context.Background())
+	waitCache(t, a)
+	if hits.Load() != 0 {
+		t.Fatalf("open hours maybeNightCache downloaded hits=%d", hits.Load())
+	}
+}
+
+func openHoursConfig() hub.Config {
+	return hub.Config{
+		StationID: 1,
+		TimeZone:  "UTC",
+		OperatingHours: map[string][]hub.HoursWindow{
+			"mon": {{Start: "09:00", End: "18:00"}},
+		},
+		Screens: []hub.Screen{{ID: 7, ADBSerial: "192.168.1.21:5555"}},
+	}
+}
+
+func writeDiskConfig(t *testing.T, dir string, cfg hub.Config) {
+	t.Helper()
+	raw, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "config.json"), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
